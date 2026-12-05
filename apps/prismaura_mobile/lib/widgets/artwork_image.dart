@@ -3,6 +3,24 @@ import 'package:flutter/cupertino.dart';
 import '../theme/aurora_themes.dart';
 import 'prism_ui.dart';
 
+/// NetEase rejects the default Dart client and watermarked `imageView` links.
+String cleanArtworkUrl(String? url) {
+  var clean = url?.trim() ?? '';
+  if (clean.startsWith('//')) clean = 'https:$clean';
+  if (clean.contains('music.126.net/') && clean.contains('imageView=')) {
+    final qIdx = clean.indexOf('?');
+    if (qIdx > 0) clean = '${clean.substring(0, qIdx)}?param=400y400';
+  }
+  return clean;
+}
+
+Map<String, String>? artworkRequestHeaders(String url) {
+  if (url.contains('126.net') || url.contains('163.com')) {
+    return const {'Referer': 'https://music.163.com/'};
+  }
+  return null;
+}
+
 class ArtworkImage extends StatelessWidget {
   const ArtworkImage({
     super.key,
@@ -18,17 +36,10 @@ class ArtworkImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = PrismPalette.of(context);
-    var clean = url?.trim() ?? '';
-    if (clean.startsWith('//')) clean = 'https:$clean';
-    if (clean.contains('music.126.net/') && clean.contains('imageView=')) {
-      final qIdx = clean.indexOf('?');
-      if (qIdx > 0) clean = '${clean.substring(0, qIdx)}?param=400y400';
-    }
+    final clean = cleanArtworkUrl(url);
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
     final decodePx = (size * dpr).round().clamp(48, 800);
-    final headers = (clean.contains('126.net') || clean.contains('163.com'))
-        ? const {'Referer': 'https://music.163.com/'}
-        : null;
+    final headers = artworkRequestHeaders(clean);
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),

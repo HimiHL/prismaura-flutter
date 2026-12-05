@@ -138,18 +138,20 @@ class NowPlayingPage extends ConsumerWidget {
       ),
     );
 
+    final artUrl = cleanArtworkUrl(track.artwork);
     return ColoredBox(
       color: p.bg,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (track.artwork != null && track.artwork!.startsWith('http'))
+          if (artUrl.startsWith('http'))
             Opacity(
               opacity: p.isDark ? 0.24 : 0.14,
               child: ImageFiltered(
                 imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
                 child: Image.network(
-                  track.artwork!,
+                  artUrl,
+                  headers: artworkRequestHeaders(artUrl),
                   cacheWidth: 160,
                   gaplessPlayback: true,
                   fit: BoxFit.cover,

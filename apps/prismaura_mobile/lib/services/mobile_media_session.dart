@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
 import '../state/app_providers.dart' as app;
+import '../widgets/artwork_image.dart';
 
 /// Bridges PrismAura's shared [PlaybackNotifier] to iOS Control Center / Lock Screen
 /// (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`) and Android Media Notification
@@ -78,8 +79,8 @@ class PrismMediaSessionHandler extends audio_svc.BaseAudioHandler
       _lastItemKey = itemKey;
       _lastDuration = effectiveDuration;
       Uri? artUri;
-      final rawArt = track.artwork?.trim();
-      if (rawArt != null && rawArt.isNotEmpty) {
+      final rawArt = cleanArtworkUrl(track.artwork);
+      if (rawArt.startsWith('http')) {
         artUri = Uri.tryParse(rawArt);
       }
       mediaItem.add(
@@ -92,6 +93,7 @@ class PrismMediaSessionHandler extends audio_svc.BaseAudioHandler
               : null,
           duration: effectiveDuration > Duration.zero ? effectiveDuration : null,
           artUri: artUri,
+          artHeaders: artworkRequestHeaders(rawArt),
         ),
       );
     }
