@@ -1,0 +1,1038 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:prismaura_core/prismaura_core.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../pages/cloud_page.dart';
+import '../pages/discover_page.dart';
+import '../pages/library_page.dart';
+import '../pages/mv_player_page.dart';
+import '../pages/now_playing_page.dart';
+import '../pages/search_page.dart';
+import '../pages/settings_page.dart';
+import '../services/desktop_tray_service.dart';
+import '../state/app_providers.dart';
+import '../theme/aurora_themes.dart';
+import 'artwork_image.dart';
+import 'prism_ui.dart';
+
+class DesktopShell extends ConsumerStatefulWidget {
+  const DesktopShell({super.key});
+
+  @override
+  ConsumerState<DesktopShell> createState() => _DesktopShellState();
+}
+
+class _DesktopShellState extends ConsumerState<DesktopShell> {
+  int _navIndex = 0;
+  bool _showQueueDrawer = false;
+  DesktopTrayService? _trayService;
+
+  static const _pages = [
+    DiscoverPage(),
+    SearchPage(),
+    LibraryPage(),
+    CloudPage(),
+    SettingsPage(),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    final tray = DesktopTrayService(
+      shouldCloseToTray: () => ref.read(settingsProvider).closeToTray,
+      onTogglePlayPause: () =>
+          ref.read(playbackProvider.notifier).togglePlayPause(),
+      onPrev: () => ref.read(playbackProvider.notifier).previous(),
+      onNext: () => ref.read(playbackProvider.notifier).next(),
+      onBeforeQuit: () async {
+        await ref.read(playerEngineProvider).dispose();
+        await ref.read(jsEngineProvider).dispose();
+      },
+    );
+    _trayService = tray;
+    unawaited(tray.init().then((_) {
+      if (!mounted) return;
+      final pb = ref.read(playbackProvider);
+      tray.updatePlayback(
+        trackTitle: pb.currentTrack?.title,
+        artist: pb.currentTrack?.artist,
+        isPlaying: pb.isPlaying,
+      );
+    }));
+  }
+
+  @override
+  void dispose() {
+    _trayService?.disposeTray();
+    HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
+    super.dispose();
+  }
+
+  /// Desktop media shortcuts: Space (play/pause), Ctrl+Left/Right (prev/next),
+  /// Ctrl+Up/Down (volume +/-5%). Automatically yields when typing in a TextField.
+  bool _handleKeyEvent(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    final focusedWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    if (focusedWidget is EditableText) return false;
+
+    final isCtrl = HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.escape && _showQueueDrawer) {
+      setState(() => _showQueueDrawer = false);
+      return true;
+    }
+    if (!isCtrl && key == LogicalKeyboardKey.space) {
+      ref.read(playbackProvider.notifier).togglePlayPause();
+      return true;
+    }
+    if (isCtrl && key == LogicalKeyboardKey.arrowRight) {
+      ref.read(playbackProvider.notifier).next();
+      return true;
+    }
+    if (isCtrl && key == LogicalKeyboardKey.arrowLeft) {
+      ref.read(playbackProvider.notifier).previous();
+      return true;
+    }
+    if (isCtrl && key == LogicalKeyboardKey.arrowUp) {
+      final vol = ref.read(playbackProvider).volume;
+      ref.read(playbackProvider.notifier).setVolume(vol + 5);
+      return true;
+    }
+    if (isCtrl && key == LogicalKeyboardKey.arrowDown) {
+      final vol = ref.read(playbackProvider).volume;
+      ref.read(playbackProvider.notifier).setVolume(vol - 5);
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Sync tray tooltip & play/pause label only when track or playing state changes (0 overhead at 10Hz).
+    ref.listen<(String?, String?, bool)>(
+      playbackProvider.select(
+        (s) => (s.currentTrack?.title, s.currentTrack?.artist, s.isPlaying),
+      ),
+      (_, next) => _trayService?.updatePlayback(
+        trackTitle: next.$1,
+        artist: next.$2,
+        isPlaying: next.$3,
+      ),
+    );
+
+    // Only watch errorMessage here — ZERO 10Hz rebuilds of sidebar or pages!
+    final errorMessage =
+        ref.watch(playbackProvider.select((s) => s.errorMessage));
+    final p = PrismPalette.of(context);
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: PrismBackdrop(
+        child: Column(
+          children: [
+            Expanded(
+              child: Stack(
+                children: [
+                  Row(
+                    children: [
+                      // Full-height Left Sidebar (seamless brand header + nav, zero seam in frosted mode)
+                  PrismFrostLayer(
+                    sigma: 24,
+                    child: Container(
+                      width: 216,
+                      decoration: BoxDecoration(
+                        color: p.sidebarBg,
+                        border: Border(right: BorderSide(color: p.border)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (Platform.isMacOS)
+                            const DragToMoveArea(
+                              child: SizedBox(height: 28, width: double.infinity),
+                            ),
+                          DragToMoveArea(
+                            child: SizedBox(
+                              height: Platform.isMacOS ? 40 : 46,
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 18),
+                                child: Row(
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(6),
+                                      child: Image.asset(
+                                        'assets/tray/app_icon.png',
+                                        width: 22,
+                                        height: 22,
+                                        filterQuality: FilterQuality.medium,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Text(
+                                      'PrismAura',
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0.3,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          _sectionLabel('探索', p),
+                          _SidebarItem(
+                            icon: Icons.explore_rounded,
+                            label: '发现音乐',
+                            selected: _navIndex == 0,
+                            onTap: () => setState(() => _navIndex = 0),
+                          ),
+                          _SidebarItem(
+                            icon: Icons.search_rounded,
+                            label: '聚合搜索',
+                            selected: _navIndex == 1,
+                            onTap: () => setState(() => _navIndex = 1),
+                          ),
+                          const SizedBox(height: 14),
+                          _sectionLabel('音乐库', p),
+                          _SidebarItem(
+                            icon: Icons.library_music_rounded,
+                            label: '我的曲库',
+                            selected: _navIndex == 2,
+                            onTap: () => setState(() => _navIndex = 2),
+                          ),
+                          _SidebarItem(
+                            icon: Icons.cloud_queue_rounded,
+                            label: '云端同步',
+                            selected: _navIndex == 3,
+                            onTap: () => setState(() => _navIndex = 3),
+                          ),
+                          const Spacer(),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: Divider(color: p.border),
+                          ),
+                          const SizedBox(height: 8),
+                          _SidebarItem(
+                            icon: Icons.extension_rounded,
+                            label: '音源与设置',
+                            selected: _navIndex == 4,
+                            onTap: () => setState(() => _navIndex = 4),
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Right side: on Windows/Linux show window controls bar; on macOS
+                  // traffic lights live in the left sidebar so only keep a slim drag strip.
+                  Expanded(
+                    child: Column(
+                      children: [
+                        if (Platform.isMacOS)
+                          const DragToMoveArea(
+                            child: SizedBox(height: 10, width: double.infinity),
+                          )
+                        else
+                          const PrismWindowTitleBar(),
+                        Expanded(
+                          child: Stack(
+                            children: [
+                              IndexedStack(index: _navIndex, children: _pages),
+                              if (errorMessage != null)
+                                Positioned(
+                                  top: 12,
+                                  right: 20,
+                                  child: Container(
+                                    constraints:
+                                        const BoxConstraints(maxWidth: 420),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 14, vertical: 10),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xEB2B121C),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: const Color(0x66FB7185),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.error_outline_rounded,
+                                            color: Color(0xFFFB7185), size: 17),
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            errorMessage,
+                                            style: const TextStyle(
+                                                fontSize: 12.5,
+                                                color: Colors.white),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        PrismButton(
+                                          label: '下一首',
+                                          compact: true,
+                                          onPressed: () => ref
+                                              .read(playbackProvider.notifier)
+                                              .next(),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                    ],
+                  ),
+                  // Click-outside barrier to dismiss queue drawer
+                  Positioned.fill(
+                    top: Platform.isMacOS ? 0 : 46,
+                    child: IgnorePointer(
+                      ignoring: !_showQueueDrawer,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(() => _showQueueDrawer = false),
+                        child: AnimatedOpacity(
+                          duration: const Duration(milliseconds: 200),
+                          opacity: _showQueueDrawer ? 1.0 : 0.0,
+                          child: ColoredBox(
+                            color: Colors.black.withValues(
+                              alpha: p.isDark ? 0.34 : 0.12,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Slide-over floating queue drawer (never squeezes main content)
+                  AnimatedPositioned(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    top: Platform.isMacOS ? 10 : 46,
+                    bottom: 0,
+                    right: _showQueueDrawer ? 0 : -340,
+                    width: 320,
+                    child: IgnorePointer(
+                      ignoring: !_showQueueDrawer,
+                      child: _QueuePanel(
+                        onClose: () =>
+                            setState(() => _showQueueDrawer = false),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            _BottomDock(
+              showQueueDrawer: _showQueueDrawer,
+              onToggleQueue: () =>
+                  setState(() => _showQueueDrawer = !_showQueueDrawer),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionLabel(String text, PrismPalette p) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 4, 16, 6),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.8,
+            color: p.textMuted,
+          ),
+        ),
+      );
+}
+
+class _QueuePanel extends ConsumerWidget {
+  const _QueuePanel({required this.onClose});
+
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    final queue = ref.watch(playbackProvider.select((s) => s.queue));
+    final currentIndex =
+        ref.watch(playbackProvider.select((s) => s.currentIndex));
+    final isRadar =
+        ref.watch(playbackProvider.select((s) => s.isPersonalRadar));
+
+    return PrismFrostLayer(
+      sigma: 24,
+      child: Container(
+        width: 320,
+        decoration: BoxDecoration(
+          color: p.isFrosted ? p.dialogBg : p.sidebarBg,
+          borderRadius: const BorderRadius.only(topLeft: Radius.circular(14)),
+          border: Border(
+            left: BorderSide(color: p.border),
+            top: BorderSide(color: p.border),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: p.isDark ? 0.42 : 0.12),
+              blurRadius: 24,
+              offset: const Offset(-6, 0),
+            ),
+          ],
+        ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+            child: Row(
+              children: [
+                Text(
+                  isRadar
+                      ? '私人雷达 (${queue.length})'
+                      : '播放队列 (${queue.length})',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  icon: Icon(Icons.close_rounded, size: 16, color: p.textMuted),
+                  onPressed: onClose,
+                ),
+              ],
+            ),
+          ),
+          Divider(color: p.border),
+          Expanded(
+            child: queue.isEmpty
+                ? Center(
+                    child: Text('播放队列为空',
+                        style: TextStyle(fontSize: 13, color: p.textMuted)),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    itemCount: queue.length,
+                    itemBuilder: (context, i) => _QueueRow(
+                      item: queue[i],
+                      isCurrent: i == currentIndex,
+                      onTap: () => ref
+                          .read(playbackProvider.notifier)
+                          .selectQueueIndex(i),
+                      onRemove: () => ref
+                          .read(playbackProvider.notifier)
+                          .removeFromQueue(i),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+      ),
+    );
+  }
+}
+
+class _BottomDock extends ConsumerWidget {
+  const _BottomDock({
+    required this.showQueueDrawer,
+    required this.onToggleQueue,
+  });
+
+  final bool showQueueDrawer;
+  final VoidCallback onToggleQueue;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    // Watch ONLY non-ticking state; seek bar & time text are isolated Consumers!
+    final track = ref.watch(playbackProvider.select((s) => s.currentTrack));
+    final isPlaying = ref.watch(playbackProvider.select((s) => s.isPlaying));
+    final order = ref.watch(playbackProvider.select((s) => s.order));
+    final volume = ref.watch(playbackProvider.select((s) => s.volume));
+    final activeQuality =
+        ref.watch(playbackProvider.select((s) => s.activeQuality));
+    final preferredQuality =
+        ref.watch(settingsProvider.select((s) => s.preferredQuality));
+    final isFav = track != null &&
+        ref.watch(libraryProvider.select((s) => s.isFavorite(track.key)));
+    final plugin = track != null
+        ? ref.watch(pluginsProvider.select((s) => s.byId(track.pluginId)))
+        : null;
+    final availableQualities = track != null && track.qualities.isNotEmpty
+        ? QualityRanks.sortQualities(track.qualities)
+        : QualityRanks.sortQualities(
+            plugin?.meta.supportedQualities ?? QualityRanks.defaultQualities,
+          );
+
+    return PrismFrostLayer(
+      sigma: 28,
+      child: Container(
+        decoration: BoxDecoration(
+          color: p.dockBg,
+          border: Border(top: BorderSide(color: p.border)),
+        ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Isolated Consumer: ONLY thin top seek bar rebuilds at 10Hz
+          SizedBox(
+            height: 10,
+            child: Consumer(
+              builder: (context, seekRef, _) {
+                final pos =
+                    seekRef.watch(playbackProvider.select((s) => s.position));
+                final buf =
+                    seekRef.watch(playbackProvider.select((s) => s.buffered));
+                final dur =
+                    seekRef.watch(playbackProvider.select((s) => s.duration));
+                final loading =
+                    seekRef.watch(playbackProvider.select((s) => s.isBuffering));
+                final effectiveDur = dur > Duration.zero
+                    ? dur
+                    : (track?.duration ?? Duration.zero);
+                return PrismSeekSlider(
+                  position: pos,
+                  buffered: buf,
+                  duration: effectiveDur,
+                  isLoading: loading,
+                  enabled: track != null,
+                  onSeek: (d) =>
+                      seekRef.read(playbackProvider.notifier).seek(d),
+                );
+              },
+            ),
+          ),
+          SizedBox(
+            height: 68,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Row(
+                children: [
+                  // Left: Cover + Meta
+                  Expanded(
+                    flex: 4,
+                    child: MouseRegion(
+                      cursor: track == null
+                          ? SystemMouseCursors.basic
+                          : SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: track == null
+                            ? null
+                            : () => Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                      builder: (_) => const NowPlayingPage()),
+                                ),
+                        child: Row(
+                          children: [
+                            ArtworkImage(
+                                url: track?.artwork, size: 46, radius: 9),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: SizedBox(
+                                height: 46,
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      track?.title ?? 'PrismAura',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      textHeightBehavior:
+                                          const TextHeightBehavior(
+                                        applyHeightToFirstAscent: false,
+                                        applyHeightToLastDescent: false,
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        height: 1.2,
+                                        fontWeight: FontWeight.w600,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 5),
+                                    _DockTimeLine(track: track),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (track != null)
+                              IconButton(
+                                icon: Icon(
+                                  isFav
+                                      ? Icons.favorite_rounded
+                                      : Icons.favorite_border_rounded,
+                                  size: 18,
+                                  color: isFav
+                                      ? const Color(0xFFFB7185)
+                                      : p.textSecondary,
+                                ),
+                                onPressed: () => ref
+                                    .read(libraryProvider.notifier)
+                                    .toggleFavorite(track),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  // Center: Transport Controls
+                  Expanded(
+                    flex: 4,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        IconButton(
+                          tooltip: '切换循环模式',
+                          icon: Icon(
+                            switch (order) {
+                              PlaybackOrder.sequential => Icons.repeat_rounded,
+                              PlaybackOrder.repeatOne =>
+                                Icons.repeat_one_rounded,
+                              PlaybackOrder.shuffle => Icons.shuffle_rounded,
+                            },
+                            size: 18,
+                            color: p.textSecondary,
+                          ),
+                          onPressed: () =>
+                              ref.read(playbackProvider.notifier).cycleOrder(),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          tooltip: '上一首 (Ctrl+←)',
+                          icon: Icon(Icons.skip_previous_rounded,
+                              size: 24, color: p.textPrimary),
+                          onPressed: () =>
+                              ref.read(playbackProvider.notifier).previous(),
+                        ),
+                        const SizedBox(width: 6),
+                        MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: GestureDetector(
+                            onTap: () => ref
+                                .read(playbackProvider.notifier)
+                                .togglePlayPause(),
+                            child: Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: p.playBtnBg,
+                                border: Border.all(color: p.border),
+                              ),
+                              alignment: Alignment.center,
+                              child: Icon(
+                                isPlaying
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                color: p.playBtnFg,
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton(
+                          tooltip: '下一首 (Ctrl+→)',
+                          icon: Icon(Icons.skip_next_rounded,
+                              size: 24, color: p.textPrimary),
+                          onPressed: () =>
+                              ref.read(playbackProvider.notifier).next(),
+                        ),
+                        const SizedBox(width: 4),
+                        SizedBox(
+                          width: 40,
+                          height: 40,
+                          child: (track != null &&
+                                  track.hasMv &&
+                                  plugin?.meta.capabilities.mvSource == true)
+                              ? IconButton(
+                                  tooltip: '播放 MV',
+                                  icon: Icon(Icons.ondemand_video_rounded,
+                                      size: 18, color: p.accent),
+                                  onPressed: () => Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                        builder: (_) =>
+                                            MvPlayerPage(track: track)),
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // Right: Volume + Lyrics + Queue
+                  Expanded(
+                    flex: 4,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        Icon(Icons.volume_up_rounded,
+                            size: 16, color: p.textSecondary),
+                        SizedBox(
+                          width: 90,
+                          child: SliderTheme(
+                            data: SliderThemeData(
+                              trackHeight: 2.5,
+                              activeTrackColor: p.textSecondary,
+                              inactiveTrackColor: p.border,
+                              thumbColor: p.textPrimary,
+                              overlayShape: SliderComponentShape.noOverlay,
+                              thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 4.5),
+                            ),
+                            child: Slider(
+                              value: volume.clamp(0, 100),
+                              max: 100,
+                              onChanged: (v) => ref
+                                  .read(playbackProvider.notifier)
+                                  .setVolume(v),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton(
+                          tooltip: '全屏极光词页',
+                          icon: Icon(Icons.lyrics_outlined,
+                              size: 18, color: p.textSecondary),
+                          onPressed: track == null
+                              ? null
+                              : () => Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                        builder: (_) => const NowPlayingPage()),
+                                  ),
+                        ),
+                        IconButton(
+                          tooltip: '播放队列',
+                          icon: Icon(
+                            Icons.queue_music_rounded,
+                            size: 19,
+                            color: showQueueDrawer ? p.accent : p.textSecondary,
+                          ),
+                          onPressed: onToggleQueue,
+                        ),
+                        if (track != null) ...[
+                          const SizedBox(width: 6),
+                          PrismMenuButton<String>(
+                            tooltip: '当前播放音质（点击切换）',
+                            menuWidth: 168,
+                            preferAbove: true,
+                            onSelected: (q) => ref
+                                .read(playbackProvider.notifier)
+                                .switchQuality(q),
+                            entriesBuilder: () {
+                              final current =
+                                  activeQuality ?? preferredQuality;
+                              return [
+                                for (final q in availableQualities)
+                                  PrismMenuEntry.item(
+                                    value: q,
+                                    label: QualityRanks.formatLabel(q),
+                                    selected: q == current,
+                                  ),
+                              ];
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(6),
+                                color: p.chipActiveBg,
+                              ),
+                              child: Text(
+                                _shortQualityLabel(
+                                  activeQuality ?? preferredQuality,
+                                ),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.chipActiveFg,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+      ),
+    );
+  }
+
+  String _shortQualityLabel(String q) {
+    final kbps = QualityRanks.numericKbps(q);
+    if (kbps != null) return '${kbps}k';
+    return switch (q.toLowerCase()) {
+      'low' => '流畅',
+      'standard' => '标准',
+      'high' => '高品质',
+      'super' => '无损',
+      'flac' => 'FLAC',
+      'flac24bit' => 'Hi-Res 24bit',
+      'hires' => 'Hi-Res',
+      'dolby' => '杜比',
+      'atmos' => 'Atmos',
+      'atmos_plus' => 'Atmos+',
+      'master' => '母带',
+      _ => q.toUpperCase(),
+    };
+  }
+}
+
+/// Tiny isolated widget that ONLY updates the `artist · mm:ss / mm:ss` text.
+class _DockTimeLine extends ConsumerWidget {
+  const _DockTimeLine({required this.track});
+
+  final MusicItem? track;
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes;
+    final s = d.inSeconds % 60;
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    if (track == null) {
+      return Text(
+        '选择一首歌曲开始聆听',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11.5, color: p.textMuted),
+      );
+    }
+    final pos = ref.watch(playbackProvider.select((s) => s.position));
+    final dur = ref.watch(playbackProvider.select((s) => s.duration));
+    final effectiveDur =
+        dur > Duration.zero ? dur : (track!.duration ?? Duration.zero);
+    final displayPos =
+        effectiveDur > Duration.zero && pos > effectiveDur ? effectiveDur : pos;
+
+    return ExcludeSemantics(
+      child: Text(
+        '${track!.artist}  ·  ${_fmt(displayPos)} / ${_fmt(effectiveDur)}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textHeightBehavior: const TextHeightBehavior(
+          applyHeightToFirstAscent: false,
+          applyHeightToLastDescent: false,
+        ),
+        style: TextStyle(fontSize: 11.5, height: 1.2, color: p.textMuted),
+      ),
+    );
+  }
+}
+
+class _QueueRow extends StatefulWidget {
+  const _QueueRow({
+    required this.item,
+    required this.isCurrent,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final MusicItem item;
+  final bool isCurrent;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  State<_QueueRow> createState() => _QueueRowState();
+}
+
+class _QueueRowState extends State<_QueueRow> {
+  bool _hover = false;
+
+  @override
+  void didUpdateWidget(covariant _QueueRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.key != widget.item.key && _hover) _hover = false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final bg = widget.isCurrent
+        ? p.accent.withValues(alpha: _hover ? 0.21 : 0.14)
+        : (_hover
+            ? (p.isDark
+                ? Colors.white.withValues(alpha: 0.06)
+                : Colors.black.withValues(alpha: 0.05))
+            : Colors.transparent);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              color: bg,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: widget.isCurrent
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: widget.isCurrent ? p.accent : p.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        widget.item.artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: Icon(Icons.close_rounded,
+                      size: 14, color: _hover ? p.textPrimary : p.textMuted),
+                  onPressed: widget.onRemove,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarItem extends StatefulWidget {
+  const _SidebarItem({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarItem> createState() => _SidebarItemState();
+}
+
+class _SidebarItemState extends State<_SidebarItem> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final bgColor = widget.selected
+        ? p.accent.withValues(
+            alpha: _hover
+                ? (p.isDark ? 0.22 : 0.16)
+                : (p.isDark ? 0.15 : 0.11),
+          )
+        : (_hover
+            ? (p.isDark
+                ? Colors.white.withValues(alpha: 0.06)
+                : Colors.black.withValues(alpha: 0.05))
+            : Colors.transparent);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(9),
+              color: bgColor,
+            ),
+            child: Row(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 3,
+                  height: widget.selected ? 16 : 0,
+                  margin: const EdgeInsets.only(right: 9),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(2),
+                    color: p.accent,
+                  ),
+                ),
+                Icon(
+                  widget.icon,
+                  size: 18,
+                  color: widget.selected
+                      ? p.accent
+                      : (_hover ? p.textPrimary : p.textSecondary),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  widget.label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight:
+                        widget.selected ? FontWeight.w600 : FontWeight.w500,
+                    color: (widget.selected || _hover)
+                        ? p.textPrimary
+                        : p.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

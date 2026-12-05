@@ -1,0 +1,1444 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:prismaura_core/prismaura_core.dart';
+import 'package:prismaura_js_engine/prismaura_js_engine.dart';
+import 'package:prismaura_player/prismaura_player.dart';
+import 'package:prismaura_storage/prismaura_storage.dart';
+
+import '../theme/aurora_themes.dart';
+
+// --- Core singletons overridden in main() ---
+
+final storageProvider = Provider<PrismauraStorage>((ref) {
+  throw UnimplementedError('storageProvider must be overridden in main()');
+});
+
+final jsEngineProvider = Provider<JsEngine>((ref) {
+  final engine = QuickJsPluginEngine();
+  ref.onDispose(engine.dispose);
+  return engine;
+});
+
+final pluginManagerProvider = Provider<PluginManager>((ref) {
+  return PluginManager(jsEngine: ref.watch(jsEngineProvider));
+});
+
+final playerEngineProvider = Provider<PrismauraPlayerEngine>((ref) {
+  final engine = PrismauraPlayerEngine();
+  ref.onDispose(engine.dispose);
+  return engine;
+});
+
+// --- Theme & Preferences ---
+
+class SettingsState {
+  const SettingsState({
+    this.themeId = AuroraThemeId.dark,
+    this.preferredQuality = 'high',
+    this.closeToTray = true,
+  });
+
+  final AuroraThemeId themeId;
+  final String preferredQuality;
+  final bool closeToTray;
+
+  SettingsState copyWith({
+    AuroraThemeId? themeId,
+    String? preferredQuality,
+    bool? closeToTray,
+  }) =>
+      SettingsState(
+        themeId: themeId ?? this.themeId,
+        preferredQuality: preferredQuality ?? this.preferredQuality,
+        closeToTray: closeToTray ?? this.closeToTray,
+      );
+}
+
+class SettingsNotifier extends StateNotifier<SettingsState> {
+  SettingsNotifier(this._storage) : super(_load(_storage));
+
+  final PrismauraStorage _storage;
+
+  static SettingsState _load(PrismauraStorage storage) {
+    final map = storage.loadSettings();
+    return SettingsState(
+      themeId: AuroraThemeId.fromKey(map['theme']?.toString()),
+      preferredQuality: map['quality']?.toString() ?? 'high',
+      closeToTray: map['closeToTray'] is bool ? map['closeToTray'] as bool : true,
+    );
+  }
+
+  void _persist() {
+    _storage.saveSettings({
+      'theme': state.themeId.key,
+      'quality': state.preferredQuality,
+      'closeToTray': state.closeToTray,
+    });
+  }
+
+  void setTheme(AuroraThemeId id) {
+    state = state.copyWith(themeId: id);
+    _persist();
+  }
+
+  void setPreferredQuality(String quality) {
+    state = state.copyWith(preferredQuality: quality);
+    _persist();
+  }
+
+  void setCloseToTray(bool value) {
+    state = state.copyWith(closeToTray: value);
+    _persist();
+  }
+
+  void reloadFromStorage() {
+    state = _load(_storage);
+  }
+}
+
+final settingsProvider =
+    StateNotifierProvider<SettingsNotifier, SettingsState>((ref) {
+  return SettingsNotifier(ref.watch(storageProvider));
+});
+
+// --- Plugins & Subscriptions ---
+
+class PluginsState {
+  const PluginsState({
+    this.plugins = const [],
+    this.subscriptions = const [],
+    this.accounts = const {},
+    this.busy = false,
+  });
+
+  final List<InstalledPlugin> plugins;
+  final List<PluginSubscription> subscriptions;
+  final Map<String, AccountInfo> accounts;
+  final bool busy;
+
+  List<InstalledPlugin> get enabledPlugins =>
+      plugins.where((p) => p.enabled).toList();
+
+  InstalledPlugin? byId(String id) {
+    for (final p in plugins) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  PluginsState copyWith({
+    List<InstalledPlugin>? plugins,
+    List<PluginSubscription>? subscriptions,
+    Map<String, AccountInfo>? accounts,
+    bool? busy,
+  }) =>
+      PluginsState(
+        plugins: plugins ?? this.plugins,
+        subscriptions: subscriptions ?? this.subscriptions,
+        accounts: accounts ?? this.accounts,
+        busy: busy ?? this.busy,
+      );
+}
+
+class PluginsNotifier extends StateNotifier<PluginsState> {
+  PluginsNotifier(this._storage, this._manager)
+      : super(PluginsState(
+          plugins: _storage.loadPlugins(),
+          subscriptions: _storage.loadSubscriptions(),
+        ));
+
+  final PrismauraStorage _storage;
+  final PluginManager _manager;
+  final Random _random = Random.secure();
+
+  String _newId(String prefix) =>
+      '${prefix}_${DateTime.now().millisecondsSinceEpoch}_${_random.nextInt(9999)}';
+
+  void _reload() {
+    state = state.copyWith(
+      plugins: _storage.loadPlugins(),
+      subscriptions: _storage.loadSubscriptions(),
+    );
+  }
+
+  Future<InstalledPlugin> installFromSource(
+    String sourceCode, {
+    String installUrl = '',
+    String? subscriptionId,
+  }) async {
+    state = state.copyWith(busy: true);
+    try {
+      final meta = await _manager.describeSource(sourceCode);
+      final hash = _manager.computeSourceHash(sourceCode);
+      final existing = state.plugins
+          .where((p) =>
+              p.platform == meta.platform &&
+              (subscriptionId == null || p.subscriptionId == subscriptionId))
+          .firstOrNull;
+
+      if (existing != null && !_manager.canUpgrade(existing, meta)) {
+        throw StateError(
+          '拒绝降级安装 ${meta.platform}：当前 ${existing.meta.version}，目标 ${meta.version}',
+        );
+      }
+
+      final plugin = InstalledPlugin(
+        id: existing?.id ?? _newId('plg'),
+        meta: meta,
+        sourceCode: sourceCode,
+        sourceHash: hash,
+        installUrl: installUrl.isNotEmpty
+            ? installUrl
+            : (existing?.installUrl ?? ''),
+        subscriptionId: subscriptionId ?? existing?.subscriptionId,
+        enabled: existing?.enabled ?? true,
+        order: existing?.order ?? state.plugins.length,
+        userVariables: existing?.userVariables ?? const {},
+        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      _storage.upsertPlugin(plugin);
+      _manager.invalidatePluginCaches(plugin.id);
+      _reload();
+      return plugin;
+    } finally {
+      state = state.copyWith(busy: false);
+    }
+  }
+
+  Future<InstalledPlugin> installFromUrl(
+    String url, {
+    String? subscriptionId,
+  }) async {
+    state = state.copyWith(busy: true);
+    try {
+      final fetched = await _manager.fetchAndDescribe(url.trim());
+      return await installFromSource(
+        fetched.sourceCode,
+        installUrl: url.trim(),
+        subscriptionId: subscriptionId,
+      );
+    } finally {
+      state = state.copyWith(busy: false);
+    }
+  }
+
+  Future<({int succeeded, int failed})> addOrRefreshSubscription(
+    String name,
+    String url, {
+    String? existingId,
+  }) async {
+    state = state.copyWith(busy: true);
+    try {
+      final subId = existingId ?? _newId('sub');
+      final entries = await _manager.fetchSubscription(url.trim());
+      _storage.upsertSubscription(PluginSubscription(
+        id: subId,
+        name: name.trim().isEmpty ? Uri.parse(url.trim()).host : name.trim(),
+        url: url.trim(),
+        lastCheckedAtMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+
+      var ok = 0;
+      var fail = 0;
+      for (final entry in entries) {
+        try {
+          await installFromUrl(entry.url, subscriptionId: subId);
+          ok++;
+        } catch (_) {
+          fail++;
+        }
+      }
+      _reload();
+      return (succeeded: ok, failed: fail);
+    } finally {
+      state = state.copyWith(busy: false);
+    }
+  }
+
+  void deleteSubscription(String subId) {
+    for (final p in state.plugins.where((e) => e.subscriptionId == subId)) {
+      _manager.invalidatePluginCaches(p.id);
+    }
+    _storage.deleteSubscriptionAndPlugins(subId);
+    _reload();
+  }
+
+  void setEnabled(String pluginId, bool enabled) {
+    final target = state.byId(pluginId);
+    if (target == null) return;
+    _storage.upsertPlugin(target.copyWith(enabled: enabled));
+    _manager.invalidatePluginCaches(pluginId);
+    _reload();
+  }
+
+  void updateUserVariables(String pluginId, Map<String, String> variables) {
+    final target = state.byId(pluginId);
+    if (target == null) return;
+    final merged = Map<String, String>.from(target.userVariables)
+      ..addAll(variables);
+    _storage.upsertPlugin(target.copyWith(userVariables: merged));
+    _manager.invalidatePluginCaches(pluginId);
+    _reload();
+    refreshAccountInfo(pluginId);
+  }
+
+  void clearPluginCookies(String pluginId) {
+    final engine = _manager.jsEngine;
+    if (engine is QuickJsPluginEngine) {
+      unawaited(engine.clearPluginCookies(pluginId));
+    }
+    final bridge = _manager.bridge;
+    if (bridge is DioPluginHostBridge) {
+      bridge.cookieStore.clearAll(pluginId);
+    }
+    _manager.invalidatePluginCaches(pluginId);
+  }
+
+  void deletePlugin(String pluginId) {
+    clearPluginCookies(pluginId);
+    _storage.deletePlugin(pluginId);
+    _reload();
+  }
+
+  Future<AccountInfo?> refreshAccountInfo(String pluginId) async {
+    final target = state.byId(pluginId);
+    if (target == null || !target.meta.capabilities.accountInfo) return null;
+    final info = await _manager.getAccountInfo(target);
+    state = state.copyWith(accounts: {...state.accounts, pluginId: info});
+    return info;
+  }
+}
+
+final pluginsProvider =
+    StateNotifierProvider<PluginsNotifier, PluginsState>((ref) {
+  return PluginsNotifier(
+    ref.watch(storageProvider),
+    ref.watch(pluginManagerProvider),
+  );
+});
+
+// --- Library (Favorites, Playlists, History, Backup) ---
+
+class LibraryState {
+  const LibraryState({
+    this.favorites = const [],
+    this.playlists = const [],
+    this.history = const [],
+    this.searchHistory = const [],
+  });
+
+  final List<MusicItem> favorites;
+  final List<LocalPlaylist> playlists;
+  final List<MusicItem> history;
+  final List<String> searchHistory;
+
+  bool isFavorite(String key) => favorites.any((e) => e.key == key);
+}
+
+class LibraryNotifier extends StateNotifier<LibraryState> {
+  LibraryNotifier(this._storage, this._manager) : super(_load(_storage));
+
+  final PrismauraStorage _storage;
+  final PluginManager _manager;
+
+  static LibraryState _load(PrismauraStorage s) => LibraryState(
+        favorites: s.loadFavorites(),
+        playlists: s.loadPlaylists(),
+        history: s.loadHistory(),
+        searchHistory: s.loadSearchHistory(),
+      );
+
+  void _reload() => state = _load(_storage);
+
+  void toggleFavorite(MusicItem track) {
+    _storage.toggleFavorite(track);
+    _reload();
+  }
+
+  void recordHistory(MusicItem track) {
+    _storage.recordHistory(track);
+    _reload();
+  }
+
+  void addSearchHistory(String q) {
+    _storage.addSearchHistory(q);
+    _reload();
+  }
+
+  void clearSearchHistory() {
+    _storage.clearSearchHistory();
+    _reload();
+  }
+
+  LocalPlaylist createPlaylist(String title, {List<MusicItem> tracks = const []}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final pl = LocalPlaylist(
+      id: 'pl_$now',
+      title: title.trim().isEmpty ? '新建歌单' : title.trim(),
+      artwork: tracks.firstOrNull?.artwork,
+      tracks: tracks,
+      createdAtMs: now,
+      updatedAtMs: now,
+    );
+    _storage.upsertPlaylist(pl);
+    _reload();
+    return pl;
+  }
+
+  void addTrackToPlaylist(String playlistId, MusicItem track) {
+    final target = state.playlists.where((p) => p.id == playlistId).firstOrNull;
+    if (target == null) return;
+    if (target.tracks.any((t) => t.key == track.key)) return;
+    _storage.upsertPlaylist(target.copyWith(
+      tracks: [...target.tracks, track],
+      artwork: target.artwork ?? track.artwork,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    ));
+    _reload();
+  }
+
+  void removeTrackFromPlaylist(String playlistId, String trackKey) {
+    final target = state.playlists.where((p) => p.id == playlistId).firstOrNull;
+    if (target == null) return;
+    _storage.upsertPlaylist(target.copyWith(
+      tracks: target.tracks.where((t) => t.key != trackKey).toList(),
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    ));
+    _reload();
+  }
+
+  void deletePlaylist(String playlistId) {
+    _storage.deletePlaylist(playlistId);
+    _reload();
+  }
+
+  Future<LocalPlaylist?> importPlaylistFromUrl(
+    List<InstalledPlugin> plugins,
+    String urlLike, {
+    String? customTitle,
+  }) async {
+    final result = await _manager.importByUrl(plugins, urlLike.trim());
+    if (result == null || result.tracks.isEmpty) return null;
+    final title = (customTitle != null && customTitle.trim().isNotEmpty)
+        ? customTitle.trim()
+        : (result.title ?? '导入歌单');
+    return createPlaylist(title, tracks: result.tracks);
+  }
+
+  String exportBackupJson() =>
+      const JsonEncoder.withIndent('  ').convert(_storage.exportBackup().toJson());
+
+  void importBackupJson(String jsonStr) {
+    final decoded = jsonDecode(jsonStr) as Map<String, dynamic>;
+    _storage.importBackup(LibraryBackup.fromJson(decoded));
+    _manager.clearCloudCache();
+    _reload();
+  }
+}
+
+final libraryProvider =
+    StateNotifierProvider<LibraryNotifier, LibraryState>((ref) {
+  return LibraryNotifier(
+    ref.watch(storageProvider),
+    ref.watch(pluginManagerProvider),
+  );
+});
+
+// --- Playback + Lyrics + Personal Radar Endless Continuation ---
+
+class PlaybackState {
+  const PlaybackState({
+    this.queue = const [],
+    this.currentIndex = -1,
+    this.isPlaying = false,
+    this.isBuffering = false,
+    this.position = Duration.zero,
+    this.buffered = Duration.zero,
+    this.duration = Duration.zero,
+    this.volume = 85,
+    this.order = PlaybackOrder.sequential,
+    this.activeQuality,
+    this.lyrics = const [],
+    this.lyricsLoading = false,
+    this.lyricOffsetMs = 0,
+    this.errorMessage,
+    this.isPersonalRadar = false,
+  });
+
+  final List<MusicItem> queue;
+  final int currentIndex;
+  final bool isPlaying;
+  final bool isBuffering;
+  final Duration position;
+  final Duration buffered;
+  final Duration duration;
+  final double volume;
+  final PlaybackOrder order;
+  final String? activeQuality;
+  final List<LyricLine> lyrics;
+  final bool lyricsLoading;
+  final int lyricOffsetMs;
+  final String? errorMessage;
+  final bool isPersonalRadar;
+
+  MusicItem? get currentTrack =>
+      currentIndex >= 0 && currentIndex < queue.length
+          ? queue[currentIndex]
+          : null;
+
+  PlaybackState copyWith({
+    List<MusicItem>? queue,
+    int? currentIndex,
+    bool? isPlaying,
+    bool? isBuffering,
+    Duration? position,
+    Duration? buffered,
+    Duration? duration,
+    double? volume,
+    PlaybackOrder? order,
+    String? activeQuality,
+    List<LyricLine>? lyrics,
+    bool? lyricsLoading,
+    int? lyricOffsetMs,
+    String? errorMessage,
+    bool clearError = false,
+    bool? isPersonalRadar,
+  }) =>
+      PlaybackState(
+        queue: queue ?? this.queue,
+        currentIndex: currentIndex ?? this.currentIndex,
+        isPlaying: isPlaying ?? this.isPlaying,
+        isBuffering: isBuffering ?? this.isBuffering,
+        position: position ?? this.position,
+        buffered: buffered ?? this.buffered,
+        duration: duration ?? this.duration,
+        volume: volume ?? this.volume,
+        order: order ?? this.order,
+        activeQuality: activeQuality ?? this.activeQuality,
+        lyrics: lyrics ?? this.lyrics,
+        lyricsLoading: lyricsLoading ?? this.lyricsLoading,
+        lyricOffsetMs: lyricOffsetMs ?? this.lyricOffsetMs,
+        errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+        isPersonalRadar: isPersonalRadar ?? this.isPersonalRadar,
+      );
+}
+
+class PlaybackNotifier extends StateNotifier<PlaybackState> {
+  PlaybackNotifier(this._ref) : super(const PlaybackState()) {
+    _init();
+  }
+
+  final Ref _ref;
+  final QueueController _queue = QueueController();
+  final List<StreamSubscription<dynamic>> _subs = [];
+  bool _fetchingRadar = false;
+  int _playToken = 0;
+  int _handledCompleteToken = -1;
+  int _retriedErrorToken = -1;
+  bool _userPaused = false;
+  bool _wasPlaying = false;
+  bool _switching = false;
+  bool _hasOpenedCurrentTrack = false;
+  int _lastSnapshotSaveMs = 0;
+  int _lastRepeatSeekMs = 0;
+  int _suppressBufferUntilMs = 0;
+  // Ephemeral in-memory prefetch pool (max 6 adjacent tracks, 3 min TTL, never persisted).
+  final Map<String, ({MediaSource source, int expiresAtMs})> _prefetchPool = {};
+  final Map<String, Future<MediaSource?>> _inflightPrefetch = {};
+  // Rapid next/prev must not stack plugin resolves. One resolve runs at a time
+  // and superseded tokens are dropped before getMediaSource.
+  bool _resolveActive = false;
+  bool _pendingForceRefresh = false;
+  Duration? _pendingResumePos;
+  final Map<int, Completer<void>> _switchWaiters = {};
+
+  PrismauraPlayerEngine get _player => _ref.read(playerEngineProvider);
+  PluginManager get _manager => _ref.read(pluginManagerProvider);
+  PrismauraStorage get _storage => _ref.read(storageProvider);
+
+  void _init() {
+    final savedVol = double.tryParse(_storage.getKv('playback_volume') ?? '');
+    if (savedVol != null && savedVol.isFinite) {
+      final clamped = savedVol.clamp(0.0, 100.0);
+      state = state.copyWith(volume: clamped);
+      unawaited(_player.setVolume(clamped));
+    }
+
+    final snapshot = _storage.loadResumeSnapshot();
+    if (snapshot != null && snapshot.tracks.isNotEmpty) {
+      _queue.restoreSnapshot(snapshot);
+      state = state.copyWith(
+        queue: _queue.tracks,
+        currentIndex: _queue.currentIndex,
+        order: _queue.order,
+        position: Duration(milliseconds: snapshot.positionMs),
+        duration: _queue.currentTrack?.duration ?? Duration.zero,
+        isPersonalRadar: _queue.isPersonalRadar,
+      );
+      // Silently warm up restored current track + next 3 / prev 2 on background Isolate!
+      unawaited(_warmupRestoredQueue(_playToken));
+    }
+
+    _subs.add(_player.playingStream.listen((playing) {
+      final stoppedNaturally = _wasPlaying && !playing && !_userPaused;
+      _wasPlaying = playing;
+      state = state.copyWith(
+        isPlaying: playing,
+        isBuffering: playing ? false : state.isBuffering,
+      );
+      if (stoppedNaturally && state.position.inSeconds >= 3) {
+        final dur = state.duration;
+        final nearEnd = dur > Duration.zero &&
+            state.position >= dur - const Duration(milliseconds: 1500);
+        if (nearEnd) {
+          _onTrackEnded();
+        }
+      }
+    }));
+    _subs.add(_player.bufferingStream.listen((buffering) {
+      if (buffering &&
+          DateTime.now().millisecondsSinceEpoch < _suppressBufferUntilMs) {
+        return;
+      }
+      state = state.copyWith(isBuffering: buffering);
+    }));
+    _subs.add(_player.positionStream.listen((pos) {
+      if (_switching) return;
+      state = state.copyWith(position: pos);
+      final now = DateTime.now().millisecondsSinceEpoch;
+
+      // Seamless zero-reload single-track repeat: seek back to 0:00 from mpv's
+      // in-memory back-buffer 350ms BEFORE EOF so libmpv never tears down the stream!
+      if (_queue.order == PlaybackOrder.repeatOne &&
+          state.isPlaying &&
+          state.duration > const Duration(seconds: 5) &&
+          pos >= state.duration - const Duration(milliseconds: 350) &&
+          now - _lastRepeatSeekMs > 1500) {
+        _lastRepeatSeekMs = now;
+        debugPrint('[PrismAura Playback] seamless RAM repeatOne -> seek(0)');
+        unawaited(_player.seek(Duration.zero));
+        return;
+      }
+
+      if (now - _lastSnapshotSaveMs >= 5000 && state.isPlaying) {
+        _lastSnapshotSaveMs = now;
+        _saveSnapshot();
+      }
+    }));
+    _subs.add(_player.bufferStream.listen((buf) {
+      if (_switching) return;
+      state = state.copyWith(buffered: buf);
+    }));
+    _subs.add(_player.durationStream.listen((dur) {
+      if (dur > Duration.zero) {
+        state = state.copyWith(duration: dur);
+      } else if (_wasPlaying && !_userPaused && state.position.inSeconds >= 3) {
+        // libmpv resets duration to 0:00 on EOF for some streams; treat as natural completion.
+        _onTrackEnded();
+      }
+    }));
+    _subs.add(_player.volumeStream.listen((vol) {
+      state = state.copyWith(volume: vol);
+    }));
+    _subs.add(_player.errorStream.listen((err) {
+      if (err.trim().isEmpty) return;
+      debugPrint('[PrismAura Playback] player error: $err');
+      // Auto-heal expired cached signed URLs once per track play attempt.
+      if (_retriedErrorToken != _playToken && _queue.currentTrack != null) {
+        _retriedErrorToken = _playToken;
+        debugPrint('[PrismAura Playback] retrying with forceRefresh=true');
+        unawaited(_playCurrent(forceRefresh: true, resumePos: state.position));
+        return;
+      }
+      state = state.copyWith(
+        isBuffering: false,
+        errorMessage: '播放器错误：$err',
+      );
+    }));
+    _subs.add(_player.completedStream.listen((completed) {
+      if (completed) {
+        _onTrackEnded();
+      }
+    }));
+  }
+
+  void _onTrackEnded() {
+    if (_queue.order == PlaybackOrder.repeatOne) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - _lastRepeatSeekMs > 1500) {
+        _lastRepeatSeekMs = now;
+        unawaited(_player.seek(Duration.zero).then((_) {
+          if (!_userPaused) return _player.play();
+        }));
+      }
+      return;
+    }
+    if (_handledCompleteToken == _playToken) return;
+    _handledCompleteToken = _playToken;
+    debugPrint('[PrismAura Playback] track ended -> auto next');
+    unawaited(next(userInitiated: false));
+  }
+
+  void _saveSnapshot() {
+    _storage.saveResumeSnapshot(
+      _queue.toSnapshot(positionMs: state.position.inMilliseconds),
+    );
+  }
+
+  Future<void> playQueue(
+    List<MusicItem> tracks, {
+    int startIndex = 0,
+    bool isPersonalRadar = false,
+    String? radarPluginId,
+    int radarNextPage = 2,
+    bool radarEnded = false,
+  }) async {
+    if (tracks.isEmpty) return;
+    _queue.setQueue(
+      tracks,
+      startIndex: startIndex,
+      isPersonalRadar: isPersonalRadar,
+      radarPluginId: radarPluginId,
+      radarNextPage: radarNextPage,
+      radarEnded: radarEnded,
+    );
+    await _playCurrent();
+  }
+
+  /// Fetches tracks of a remote playlist / topList / album and starts playing immediately.
+  Future<void> playRemoteEntity(
+    InstalledPlugin plugin,
+    RemoteEntity entity, {
+    required String kind, // 'playlist' | 'topList' | 'album'
+  }) async {
+    state = state.copyWith(isBuffering: true, clearError: true);
+    try {
+      final DetailPageResult res = switch (kind) {
+        'topList' => await _manager.getTopListDetail(plugin, entity, page: 1),
+        'album' => await _manager.getAlbumInfo(plugin, entity, page: 1),
+        _ => await _manager.getPlaylistInfo(plugin, entity, page: 1),
+      };
+      if (res.tracks.isEmpty) {
+        state = state.copyWith(
+          isBuffering: false,
+          errorMessage: '该歌单暂无可播放曲目',
+        );
+        return;
+      }
+      await playQueue(res.tracks, startIndex: 0);
+    } catch (e) {
+      state = state.copyWith(
+        isBuffering: false,
+        errorMessage: '加载歌单失败：$e',
+      );
+    }
+  }
+
+  Future<void> playTrack(MusicItem track) async {
+    final idx = _queue.tracks.indexWhere((t) => t.key == track.key);
+    if (idx >= 0) {
+      _queue.selectIndex(idx);
+      await _playCurrent();
+    } else {
+      await playQueue([track], startIndex: 0);
+    }
+  }
+
+  void addNext(MusicItem track) {
+    _queue.addNext(track);
+    state = state.copyWith(
+      queue: _queue.tracks,
+      currentIndex: _queue.currentIndex,
+    );
+    _saveSnapshot();
+  }
+
+  void removeFromQueue(int index) {
+    final wasCurrent = index == _queue.currentIndex;
+    _queue.removeAt(index);
+    state = state.copyWith(
+      queue: _queue.tracks,
+      currentIndex: _queue.currentIndex,
+    );
+    if (wasCurrent && _queue.currentTrack != null) {
+      _playCurrent();
+    } else if (_queue.isEmpty) {
+      _player.stop();
+    }
+    _saveSnapshot();
+  }
+
+  Future<void> selectQueueIndex(int index) async {
+    if (_queue.selectIndex(index) == null) return;
+    await _playCurrent();
+  }
+
+  Future<void> next({bool userInitiated = true}) async {
+    if (_queue.order == PlaybackOrder.repeatOne &&
+        _queue.currentTrack != null) {
+      await seekAndPlay(Duration.zero);
+      return;
+    }
+    if (_queue.next(userInitiated: userInitiated) == null) return;
+    await _playCurrent();
+  }
+
+  Future<void> previous() async {
+    if (_queue.order == PlaybackOrder.repeatOne &&
+        _queue.currentTrack != null) {
+      await seekAndPlay(Duration.zero);
+      return;
+    }
+    if (_queue.previous() == null) return;
+    await _playCurrent();
+  }
+
+  Future<void> togglePlayPause() async {
+    if (_queue.currentTrack == null) return;
+    if (_switching) {
+      // Mid-resolve: toggle intended play/pause state so completion honors user's choice.
+      _userPaused = !_userPaused;
+      state = state.copyWith(isPlaying: !_userPaused);
+      return;
+    }
+    if (!_hasOpenedCurrentTrack) {
+      _userPaused = false;
+      await _playCurrent(resumePos: state.position);
+    } else {
+      _userPaused = state.isPlaying;
+      await _player.playOrPause();
+    }
+  }
+
+  /// Explicitly pauses playback (safe and idempotent even mid-track-switch or
+  /// while buffering/opening a new track, e.g. when a sleep timer fires).
+  Future<void> pause() async {
+    _userPaused = true;
+    if (state.isPlaying) {
+      state = state.copyWith(isPlaying: false);
+    }
+    if (_switching) {
+      // Mid-resolve: _resolveCurrent will open with autoPlay: false.
+      return;
+    }
+    await _player.pause();
+  }
+
+  Future<void> seek(Duration pos) async {
+    await _player.seek(pos);
+    state = state.copyWith(position: pos);
+  }
+
+  /// Seeks to [pos] and resumes playback if currently paused (used by clicking a lyric line).
+  Future<void> seekAndPlay(Duration pos) async {
+    _userPaused = false;
+    if (!_hasOpenedCurrentTrack) {
+      await _playCurrent(resumePos: pos);
+      return;
+    }
+    await _player.seek(pos);
+    state = state.copyWith(position: pos);
+    if (!state.isPlaying) {
+      await _player.play();
+    }
+  }
+
+  Future<void> setVolume(double v) async {
+    final clamped = v.clamp(0.0, 100.0);
+    await _player.setVolume(clamped);
+    state = state.copyWith(volume: clamped);
+    _storage.setKv('playback_volume', clamped.toStringAsFixed(1));
+  }
+
+  void cycleOrder() {
+    final nextOrder = _queue.cycleOrder();
+    state = state.copyWith(order: nextOrder);
+    _saveSnapshot();
+    // Immediately prefetch the newly ordered upcoming tracks (especially on entering shuffle).
+    if (_hasOpenedCurrentTrack) {
+      unawaited(_prefetchAdjacentTracks(
+        _playToken,
+        _ref.read(settingsProvider).preferredQuality,
+      ));
+    }
+  }
+
+  void adjustLyricOffset(int deltaMs) {
+    final next = (state.lyricOffsetMs + deltaMs).clamp(-5000, 5000);
+    state = state.copyWith(lyricOffsetMs: next);
+  }
+
+  void resetLyricOffset() => state = state.copyWith(lyricOffsetMs: 0);
+
+  Future<void> switchQuality(String quality) async {
+    _ref.read(settingsProvider.notifier).setPreferredQuality(quality);
+    if (_queue.currentTrack != null) {
+      await _playCurrent(
+        forceRefresh: true,
+        resumePos: state.position,
+      );
+    }
+  }
+
+  Future<void> _playCurrent({
+    bool forceRefresh = false,
+    Duration? resumePos,
+  }) {
+    final track = _queue.currentTrack;
+    if (track == null) return Future.value();
+    final token = ++_playToken;
+    _pendingForceRefresh = forceRefresh;
+    _pendingResumePos = resumePos;
+    _userPaused = false;
+    _wasPlaying = false;
+    _switching = true;
+    _hasOpenedCurrentTrack = false;
+
+    final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final poolKey = '${track.key}|$preferredQuality';
+    final instantHit = !forceRefresh ? _prefetchPool[poolKey] : null;
+    final isInstantRamHit = instantHit != null &&
+        nowMs < instantHit.expiresAtMs &&
+        _player.isHeadCached(instantHit.source.url);
+    debugPrint(
+      '[PrismAura Playback] switch -> "${track.title}" | pool=${_prefetchPool.length} | urlHit=${instantHit != null} | headHit=$isInstantRamHit',
+    );
+    if (isInstantRamHit) {
+      // Suppress brief <400ms local-proxy probe buffering flicker on RAM hit.
+      _suppressBufferUntilMs = nowMs + 400;
+    } else {
+      _suppressBufferUntilMs = 0;
+    }
+
+    // Immediately pause previous audio when we have to wait on network resolve;
+    // on an instant RAM hit, _resolveLoop opens the new track in <2ms without a pause IPC race.
+    if (!isInstantRamHit) {
+      unawaited(_player.pause());
+    }
+    state = state.copyWith(
+      queue: _queue.tracks,
+      currentIndex: _queue.currentIndex,
+      isPlaying: false,
+      position: resumePos ?? Duration.zero,
+      // Skip spinner & buffer-bar reset when both URL & first ~10s audio head are already in RAM!
+      buffered: isInstantRamHit ? state.buffered : Duration.zero,
+      duration: track.duration ?? Duration.zero,
+      isBuffering: !isInstantRamHit,
+      clearError: true,
+      lyrics: const [],
+      lyricsLoading: true,
+      lyricOffsetMs: 0,
+      isPersonalRadar: _queue.isPersonalRadar,
+    );
+    _saveSnapshot();
+    _maybePrefetchRadar();
+
+    final done = Completer<void>();
+    _switchWaiters[token] = done;
+    _ensureResolveLoop();
+    return done.future;
+  }
+
+  void _finishSwitchWaiters(bool Function(int token) test) {
+    for (final key in _switchWaiters.keys.where(test).toList()) {
+      final waiter = _switchWaiters.remove(key);
+      if (waiter != null && !waiter.isCompleted) waiter.complete();
+    }
+  }
+
+  void _ensureResolveLoop() {
+    if (_resolveActive) return;
+    _resolveActive = true;
+    unawaited(_resolveLoop());
+  }
+
+  /// Runs a single plugin resolve at a time. Skips that were superseded while
+  /// a resolve was in flight never call getMediaSource.
+  Future<void> _resolveLoop() async {
+    try {
+      while (true) {
+        final token = _playToken;
+        _finishSwitchWaiters((t) => t < token);
+        final track = _queue.currentTrack;
+        if (track == null) {
+          _switching = false;
+          _finishSwitchWaiters((t) => t <= token);
+          return;
+        }
+        final forceRefresh = _pendingForceRefresh;
+        final resumePos = _pendingResumePos;
+        _pendingForceRefresh = false;
+        _pendingResumePos = null;
+        await _resolveCurrent(
+          token,
+          track,
+          forceRefresh: forceRefresh,
+          resumePos: resumePos,
+        );
+        if (token == _playToken) {
+          _finishSwitchWaiters((t) => t <= token);
+          return;
+        }
+      }
+    } finally {
+      _resolveActive = false;
+      if (_switchWaiters.isNotEmpty) _ensureResolveLoop();
+    }
+  }
+
+  Future<void> _resolveCurrent(
+    int token,
+    MusicItem track, {
+    required bool forceRefresh,
+    Duration? resumePos,
+  }) async {
+    if (token != _playToken) return;
+    final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final poolKey = '${track.key}|$preferredQuality';
+    final instantHit = !forceRefresh ? _prefetchPool[poolKey] : null;
+    final plugins = _ref.read(pluginsProvider);
+    final primaryPlugin = plugins.byId(track.pluginId);
+
+    String? primaryError;
+    try {
+      MediaSource? source;
+      if (!forceRefresh) {
+        if (instantHit != null && nowMs < instantHit.expiresAtMs) {
+          source = instantHit.source;
+          debugPrint('[PrismAura Playback] INSTANT PREFETCH HIT for "${track.title}"');
+        } else if (_inflightPrefetch.containsKey(poolKey)) {
+          debugPrint('[PrismAura Playback] joining in-flight prefetch for "${track.title}"');
+          source = await _inflightPrefetch[poolKey];
+        }
+      } else {
+        _prefetchPool.remove(poolKey);
+      }
+      if (token != _playToken) return;
+
+      // On forceRefresh (e.g. primary URL failed to decode), try matching enabled LX sources first.
+      if (source == null && forceRefresh) {
+        source = await _tryLxSourceResolution(
+          track,
+          preferredQuality,
+          forceRefresh: true,
+        );
+      }
+      if (token != _playToken) return;
+
+      if (source == null && primaryPlugin != null && primaryPlugin.enabled) {
+        debugPrint(
+          '[PrismAura Playback] resolving "${track.title}" via ${primaryPlugin.platform} (pref=$preferredQuality)',
+        );
+        try {
+          source = await _manager.getMediaSource(
+            primaryPlugin,
+            track,
+            preferredQuality: preferredQuality,
+            forceRefresh: forceRefresh,
+          );
+        } catch (e) {
+          primaryError = '$e';
+          debugPrint('[PrismAura Playback] primary failed: $e');
+        }
+      } else if (source == null && track.url != null && track.url!.isNotEmpty) {
+        source = MediaSource(url: track.url!);
+      }
+      if (token != _playToken) return;
+
+      // Automatic exact-ID resolution via enabled 洛雪 LX custom sources (tx/wy/kg/kw/mg).
+      if (source == null && !forceRefresh) {
+        source = await _tryLxSourceResolution(
+          track,
+          preferredQuality,
+          forceRefresh: forceRefresh,
+        );
+      }
+      if (token != _playToken) return;
+
+      // Bounded automatic source recovery across up to 2 other enabled plugins (10s max).
+      source ??= await _trySourceRecovery(track, preferredQuality);
+
+      if (token != _playToken) return;
+      _ref.read(libraryProvider.notifier).recordHistory(track);
+      if (source == null || source.url.isEmpty) {
+        _switching = false;
+        state = state.copyWith(
+          isBuffering: false,
+          lyricsLoading: false,
+          errorMessage: primaryError != null
+              ? '音源解析失败（${track.title}）：$primaryError'
+              : '无法解析音源播放地址（${track.title}）',
+        );
+        return;
+      }
+
+      // Cache the current track's resolved URL so switching Next -> Prev is instant.
+      _putPrefetchPool(poolKey, source);
+
+      debugPrint(
+        '[PrismAura Playback] opening url=${source.url} quality=${source.quality} ekey=${source.ekey != null} cek=${source.cek != null} headers=${source.effectiveHeaders.keys.toList()}',
+      );
+      state = state.copyWith(activeQuality: source.quality ?? preferredQuality);
+      _switching = false;
+      await _player.playAudioSource(
+        source,
+        startPosition: resumePos,
+        autoPlay: !_userPaused,
+      );
+      if (token != _playToken) return;
+      _hasOpenedCurrentTrack = true;
+      if (_userPaused) {
+        await _player.pause();
+      }
+
+      // Prioritize prefetching next 3 + prev 2 BEFORE lyrics on the background Isolate!
+      unawaited(_prefetchAdjacentTracks(token, preferredQuality));
+      unawaited(_loadLyrics(primaryPlugin, track, token));
+    } catch (e) {
+      if (token != _playToken) return;
+      debugPrint('[PrismAura Playback] play failed: $e');
+      _switching = false;
+      state = state.copyWith(
+        isBuffering: false,
+        lyricsLoading: false,
+        errorMessage: '播放失败: $e',
+      );
+    }
+  }
+
+  Future<MediaSource?> _tryLxSourceResolution(
+    MusicItem track,
+    String preferredQuality, {
+    bool forceRefresh = false,
+  }) async {
+    final pluginsState = _ref.read(pluginsProvider);
+    final trackPlatform = pluginsState.byId(track.pluginId)?.platform ??
+        track.raw['platform']?.toString() ??
+        '';
+    final lxKey = PluginMeta.normalizeLxPlatformKey(trackPlatform);
+    if (lxKey == null) return null;
+
+    final lxPlugins = pluginsState.enabledPlugins
+        .where((p) => p.meta.supportsLxPlatform(trackPlatform))
+        .toList();
+    if (lxPlugins.isEmpty) return null;
+
+    final lxTrack = track.copyWith(
+      raw: {...track.raw, 'lxSource': lxKey},
+    );
+
+    for (final lx in lxPlugins) {
+      try {
+        debugPrint(
+          '[PrismAura Playback] resolving "${track.title}" via LX "${lx.platform}" (source=$lxKey, pref=$preferredQuality)',
+        );
+        final src = await _manager
+            .getMediaSource(
+              lx,
+              lxTrack,
+              preferredQuality: preferredQuality,
+              forceRefresh: forceRefresh,
+            )
+            .timeout(const Duration(seconds: 10));
+        if (src != null && src.url.isNotEmpty) {
+          debugPrint(
+            '[PrismAura Playback] resolved via LX "${lx.platform}" -> quality=${src.quality}',
+          );
+          return src;
+        }
+      } catch (e) {
+        debugPrint('[PrismAura Playback] LX "${lx.platform}" failed: $e');
+      }
+    }
+    return null;
+  }
+
+  Future<MediaSource?> _trySourceRecovery(
+    MusicItem original,
+    String preferredQuality,
+  ) async {
+    final others = _ref
+        .read(pluginsProvider)
+        .enabledPlugins
+        .where((p) =>
+            p.id != original.pluginId &&
+            p.meta.supportsSearchType('music') &&
+            p.meta.capabilities.media)
+        .take(2)
+        .toList();
+    if (others.isEmpty) return null;
+
+    final query = '${original.title} ${original.artist}'.trim();
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    for (final alt in others) {
+      if (DateTime.now().isAfter(deadline)) break;
+      try {
+        final searchRes = await _manager
+            .search(alt, query: query, type: 'music')
+            .timeout(const Duration(seconds: 5));
+        final candidate = searchRes.data.whereType<MusicItem>().firstOrNull;
+        if (candidate == null) continue;
+        final src = await _manager
+            .getMediaSource(
+              alt,
+              candidate,
+              preferredQuality: preferredQuality,
+            )
+            .timeout(const Duration(seconds: 5));
+        if (src != null && src.url.isNotEmpty) {
+          debugPrint('[PrismAura Playback] recovered via ${alt.platform}');
+          return src;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> _warmupRestoredQueue(int token) async {
+    final current = _queue.currentTrack;
+    if (current == null) return;
+    final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+    final plugins = _ref.read(pluginsProvider);
+
+    // 1. Warm up the restored current track first so clicking Play is instant.
+    final curPlugin = plugins.byId(current.pluginId);
+    if (curPlugin != null && curPlugin.enabled) {
+      final poolKey = '${current.key}|$preferredQuality';
+      debugPrint('[PrismAura Startup Warmup] starting "${current.title}"...');
+      try {
+        final future = _manager.getMediaSource(
+          curPlugin,
+          current,
+          preferredQuality: preferredQuality,
+          background: true,
+        );
+        _inflightPrefetch[poolKey] = future;
+        final src = await future;
+        _inflightPrefetch.remove(poolKey);
+        if (src != null && src.url.isNotEmpty) {
+          _prefetchPool[poolKey] = (
+            source: src,
+            expiresAtMs: DateTime.now()
+                .add(const Duration(minutes: 3))
+                .millisecondsSinceEpoch,
+          );
+          // Open paused directly inside libmpv at saved position so libmpv pre-buffers
+          // 30s ahead and clicking Play is a 0ms instant resume with ZERO jitter/reload!
+          if (token == _playToken && !_hasOpenedCurrentTrack) {
+            state = state.copyWith(activeQuality: src.quality ?? preferredQuality);
+            await _player.playAudioSource(
+              src,
+              startPosition: state.position,
+              autoPlay: false,
+            );
+            if (token == _playToken) {
+              _hasOpenedCurrentTrack = true;
+              _userPaused = true;
+              unawaited(_loadLyrics(curPlugin, current, token));
+              debugPrint(
+                '[PrismAura Startup Warmup] pre-opened paused "${current.title}" in mpv!',
+              );
+            }
+          }
+        }
+      } catch (e) {
+        _inflightPrefetch.remove(poolKey);
+        debugPrint('[PrismAura Startup Warmup] failed: $e');
+      }
+    }
+
+    // 2. Then warm up next 3 + prev 2 tracks.
+    if (token == _playToken) {
+      await _prefetchAdjacentTracks(token, preferredQuality);
+    }
+  }
+
+  void _putPrefetchPool(String poolKey, MediaSource source) {
+    _prefetchPool.remove(poolKey);
+    _prefetchPool[poolKey] = (
+      source: source,
+      expiresAtMs: DateTime.now()
+          .add(const Duration(minutes: 3))
+          .millisecondsSinceEpoch,
+    );
+    if (_prefetchPool.length > 6) {
+      // Build the active 6-track window (current + next 3 + prev 2) and evict
+      // out-of-window entries first so -1 / current is NEVER evicted by +3!
+      final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+      final tracks = _queue.tracks;
+      final keep = <String>{};
+      final cur = _queue.currentTrack;
+      if (cur != null) keep.add('${cur.key}|$preferredQuality');
+      for (final idx in _queue.adjacentIndices(nextCount: 3, prevCount: 2)) {
+        if (idx >= 0 && idx < tracks.length) {
+          keep.add('${tracks[idx].key}|$preferredQuality');
+        }
+      }
+      for (final k in _prefetchPool.keys.toList()) {
+        if (_prefetchPool.length <= 6) break;
+        if (!keep.contains(k)) _prefetchPool.remove(k);
+      }
+      while (_prefetchPool.length > 6) {
+        _prefetchPool.remove(_prefetchPool.keys.first);
+      }
+    }
+  }
+
+  Future<void> _prefetchAdjacentTracks(
+    int token,
+    String preferredQuality,
+  ) async {
+    final tracks = _queue.tracks;
+    // Fetch next 3 + prev 2, then interleave [+1, -1, +2, -2, +3] so BOTH
+    // Next and Prev are warmed up first instead of waiting for +2/+3 before -1.
+    final raw = _queue.adjacentIndices(nextCount: 3, prevCount: 2);
+    if (raw.isEmpty) return;
+    final split = raw.length > 3 ? 3 : raw.length;
+    final nextPart = raw.sublist(0, split);
+    final prevPart = raw.sublist(split);
+    final indices = <int>[];
+    final maxLen = nextPart.length > prevPart.length
+        ? nextPart.length
+        : prevPart.length;
+    for (var i = 0; i < maxLen; i++) {
+      if (i < nextPart.length) indices.add(nextPart[i]);
+      if (i < prevPart.length) indices.add(prevPart[i]);
+    }
+
+    final plugins = _ref.read(pluginsProvider);
+    for (final idx in indices) {
+      if (token != _playToken) return; // User switched track; stop starting new resolves
+      final neighbor = tracks[idx];
+      final poolKey = '${neighbor.key}|$preferredQuality';
+      final existing = _prefetchPool[poolKey];
+      if (existing != null &&
+          DateTime.now().millisecondsSinceEpoch < existing.expiresAtMs) {
+        // URL is already warm; if the 512 KiB head wasn't cached yet, fetch it in background.
+        if (!_player.isHeadCached(existing.source.url)) {
+          unawaited(
+            _player.prefetchAudioHead(existing.source).then((ok) {
+              debugPrint(
+                '[PrismAura Prefetch] head-fill "${neighbor.title}" (headCached=$ok)',
+              );
+            }),
+          );
+        }
+        continue;
+      }
+      if (_inflightPrefetch.containsKey(poolKey)) continue;
+
+      final plugin = plugins.byId(neighbor.pluginId);
+      if (plugin == null || !plugin.enabled) continue;
+      debugPrint('[PrismAura Prefetch] start "${neighbor.title}"');
+      Future<MediaSource?> resolveNeighbor() async {
+        MediaSource? src = await _manager.getMediaSource(
+          plugin,
+          neighbor,
+          preferredQuality: preferredQuality,
+          background: true,
+        );
+        if (src == null || src.url.isEmpty) {
+          src = await _tryLxSourceResolution(neighbor, preferredQuality);
+        }
+        return src;
+      }
+
+      try {
+        final future = resolveNeighbor();
+        _inflightPrefetch[poolKey] = future;
+        final src = await future;
+        _inflightPrefetch.remove(poolKey);
+        if (src != null && src.url.isNotEmpty) {
+          _putPrefetchPool(poolKey, src);
+          // Download the 512 KiB audio head concurrently without blocking the next
+          // neighbor's URL resolution so +1 and -1 are both ready in ~1-2s!
+          unawaited(
+            _player.prefetchAudioHead(src).then((headOk) {
+              debugPrint(
+                '[PrismAura Prefetch] ready "${neighbor.title}" (headCached=$headOk)',
+              );
+            }),
+          );
+        }
+      } catch (e) {
+        _inflightPrefetch.remove(poolKey);
+        debugPrint('[PrismAura Prefetch] failed "${neighbor.title}": $e');
+      }
+    }
+  }
+
+  Future<void> _loadLyrics(
+    InstalledPlugin? plugin,
+    MusicItem track,
+    int token,
+  ) async {
+    try {
+      List<LyricLine> parsed = const [];
+      if (plugin != null && plugin.enabled && plugin.meta.capabilities.lyric) {
+        final payload = await _manager.getLyric(plugin, track);
+        if (payload != null) {
+          parsed = LyricParser.parsePayload(payload);
+          final wordCount = parsed.where((l) => l.isWordTimed).length;
+          debugPrint(
+            '[PrismAura Lyric] "${track.title}" keys=${payload.keys.toList()} lines=${parsed.length} wordTimed=$wordCount',
+          );
+        }
+      } else if (track.rawLrc != null && track.rawLrc!.isNotEmpty) {
+        parsed = LyricParser.parse(track.rawLrc!);
+      }
+      if (token != _playToken) return;
+      state = state.copyWith(lyrics: parsed, lyricsLoading: false);
+    } catch (_) {
+      if (token != _playToken) return;
+      state = state.copyWith(lyrics: const [], lyricsLoading: false);
+    }
+  }
+
+  Future<void> _maybePrefetchRadar() async {
+    if (_fetchingRadar || !_queue.needsRadarMore) return;
+    final pluginId = _queue.radarPluginId;
+    if (pluginId == null) return;
+    final plugin = _ref.read(pluginsProvider).byId(pluginId);
+    if (plugin == null || !plugin.enabled) return;
+
+    _fetchingRadar = true;
+    try {
+      final res = await _manager.getPersonalRadar(
+        plugin,
+        page: _queue.radarNextPage,
+      );
+      _queue.appendRadarTracks(
+        res.data,
+        nextPage: res.nextPage ?? (_queue.radarNextPage + 1),
+        isEnd: res.isEnd,
+      );
+      state = state.copyWith(
+        queue: _queue.tracks,
+        currentIndex: _queue.currentIndex,
+      );
+      _saveSnapshot();
+    } catch (_) {
+    } finally {
+      _fetchingRadar = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+}
+
+final playbackProvider =
+    StateNotifierProvider<PlaybackNotifier, PlaybackState>((ref) {
+  return PlaybackNotifier(ref);
+});

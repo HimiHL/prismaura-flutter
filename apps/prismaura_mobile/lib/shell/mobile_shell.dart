@@ -1,0 +1,872 @@
+import 'dart:async';
+import 'dart:ui';
+
+import 'package:audio_session/audio_session.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:prismaura_core/prismaura_core.dart';
+
+import '../pages/cloud_page.dart';
+import '../pages/discover_page.dart';
+import '../pages/library_page.dart';
+import '../pages/now_playing_page.dart';
+import '../pages/search_page.dart';
+import '../pages/settings_page.dart';
+import '../services/mobile_media_session.dart';
+import '../state/app_providers.dart';
+import '../theme/aurora_themes.dart';
+import '../widgets/artwork_image.dart';
+import '../widgets/prism_ui.dart';
+import 'prism_tab_bar.dart';
+
+class MobileShell extends ConsumerStatefulWidget {
+  const MobileShell({super.key});
+
+  @override
+  ConsumerState<MobileShell> createState() => _MobileShellState();
+}
+
+class _MobileShellState extends ConsumerState<MobileShell> {
+  int _navIndex = 0;
+  bool _showQueue = false;
+  double _chrome = 128;
+  bool _pausedByInterruption = false;
+  StreamSubscription<AudioInterruptionEvent>? _interruptions;
+  StreamSubscription<void>? _noisySub;
+  PlaybackNotifier? _playbackNotifier;
+
+  final _navKeys = List.generate(5, (_) => GlobalKey<NavigatorState>());
+
+  static const _pages = [
+    DiscoverPage(),
+    SearchPage(),
+    LibraryPage(),
+    CloudPage(),
+    SettingsPage(),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_bindAudioSession());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final notifier = ref.read(playbackProvider.notifier);
+      _playbackNotifier = notifier;
+      unawaited(
+        PrismMediaSessionHandler.ensureInitialized().then((handler) {
+          if (!mounted || handler == null) return;
+          handler.attach(notifier, ref.read(playbackProvider));
+        }),
+      );
+    });
+  }
+
+  Future<void> _bindAudioSession() async {
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(const AudioSessionConfiguration.music());
+      _interruptions = session.interruptionEventStream.listen((event) {
+        if (!mounted) return;
+        final playing = ref.read(playbackProvider).isPlaying;
+        if (event.begin && playing) {
+          _pausedByInterruption = true;
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        } else if (!event.begin && _pausedByInterruption) {
+          _pausedByInterruption = false;
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+      });
+      _noisySub = session.becomingNoisyEventStream.listen((_) {
+        if (!mounted) return;
+        if (ref.read(playbackProvider).isPlaying) {
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+      });
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    final notifier = _playbackNotifier;
+    if (notifier != null) {
+      PrismMediaSessionHandler.instance?.detach(notifier);
+    }
+    unawaited(_interruptions?.cancel());
+    unawaited(_noisySub?.cancel());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<PlaybackState>(playbackProvider, (_, next) {
+      PrismMediaSessionHandler.instance?.syncFromPlayback(next);
+    });
+    final p = PrismPalette.of(context);
+    final error = ref.watch(playbackProvider.select((s) => s.errorMessage));
+
+    return PrismBackdrop(
+      child: PrismChrome(
+        bottom: _chrome,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: SafeArea(
+                bottom: false,
+                child: IndexedStack(
+                  index: _navIndex,
+                  children: [
+                    for (var i = 0; i < _pages.length; i++)
+                      Navigator(
+                        key: _navKeys[i],
+                        onGenerateRoute: (_) => CupertinoPageRoute<void>(
+                          // Opaque routes do not show the shell behind them.
+                          // Paint the theme background inside the route.
+                          builder: (_) => PrismBackdrop(child: _pages[i]),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            if (error != null)
+              Positioned(
+                top: 0,
+                left: 16,
+                right: 16,
+                child: SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: const Color(0xEB2B121C),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0x66FB7185)),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                prismErrorText(error),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: Color(0xFFFFFFFF),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            PrismButton(
+                              label: '重试',
+                              primary: true,
+                              compact: true,
+                              onPressed: () {
+                                final idx = ref.read(playbackProvider).currentIndex;
+                                ref
+                                    .read(playbackProvider.notifier)
+                                    .selectQueueIndex(idx);
+                              },
+                            ),
+                            const SizedBox(width: 6),
+                            PrismButton(
+                              label: '下一首',
+                              compact: true,
+                              onPressed: () =>
+                                  ref.read(playbackProvider.notifier).next(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !_showQueue,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => setState(() => _showQueue = false),
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(begin: 0, end: _showQueue ? 1 : 0),
+                    duration: kQueueScrimDuration,
+                    curve: Curves.easeOutCubic,
+                    builder: (context, t, _) {
+                      if (t <= 0.01) return const SizedBox.shrink();
+                      final sigma = 12.0 * t;
+                      return ClipRect(
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+                          child: ColoredBox(
+                            color: const Color(0xFF000000).withValues(
+                              alpha: (p.isDark ? 0.36 : 0.16) * t,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+            AnimatedPositioned(
+              duration: kQueueSlideDuration,
+              curve: Curves.easeOutCubic,
+              left: 0,
+              right: 0,
+              bottom: _showQueue ? _chrome : -420,
+              height: 420,
+              child: IgnorePointer(
+                ignoring: !_showQueue,
+                child: _QueueSheet(open: _showQueue),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _MeasureSize(
+                onChange: (size) {
+                  if ((size.height - _chrome).abs() < 0.5) return;
+                  setState(() => _chrome = size.height);
+                },
+                child: PrismFrostGlass(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _MiniPlayer(
+                        queueOpen: _showQueue,
+                        onToggleQueue: () {
+                          FocusManager.instance.primaryFocus?.unfocus();
+                          setState(() => _showQueue = !_showQueue);
+                        },
+                      ),
+                      PrismTabBar(
+                        index: _navIndex,
+                        onChanged: (i) {
+                          FocusManager.instance.primaryFocus?.unfocus();
+                          setState(() => _navIndex = i);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MeasureSize extends StatefulWidget {
+  const _MeasureSize({required this.child, required this.onChange});
+
+  final Widget child;
+  final ValueChanged<Size> onChange;
+
+  @override
+  State<_MeasureSize> createState() => _MeasureSizeState();
+}
+
+class _MeasureSizeState extends State<_MeasureSize> {
+  Size? _last;
+
+  void _measure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = context.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize) return;
+      if (_last == box.size) return;
+      _last = box.size;
+      widget.onChange(box.size);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _measure();
+    return NotificationListener<SizeChangedLayoutNotification>(
+      onNotification: (_) {
+        _measure();
+        return false;
+      },
+      child: SizeChangedLayoutNotifier(child: widget.child),
+    );
+  }
+}
+
+class _MiniPlayer extends ConsumerWidget {
+  const _MiniPlayer({required this.queueOpen, required this.onToggleQueue});
+
+  final bool queueOpen;
+  final VoidCallback onToggleQueue;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    final track = ref.watch(playbackProvider.select((s) => s.currentTrack));
+    final isPlaying = ref.watch(playbackProvider.select((s) => s.isPlaying));
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+          SizedBox(
+            height: 10,
+            child: Consumer(
+              builder: (context, seekRef, _) {
+                final pos = seekRef.watch(playbackProvider.select((s) => s.position));
+                final buf = seekRef.watch(playbackProvider.select((s) => s.buffered));
+                final dur = seekRef.watch(playbackProvider.select((s) => s.duration));
+                final loading =
+                    seekRef.watch(playbackProvider.select((s) => s.isBuffering));
+                final effective = dur > Duration.zero
+                    ? dur
+                    : (track?.duration ?? Duration.zero);
+                return PrismSeekSlider(
+                  position: pos,
+                  buffered: buf,
+                  duration: effective,
+                  isLoading: loading,
+                  enabled: track != null,
+                  onSeek: (d) => seekRef.read(playbackProvider.notifier).seek(d),
+                );
+              },
+            ),
+          ),
+          SizedBox(
+            height: 64,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  const Expanded(child: _MiniTrackPager()),
+                  const SizedBox(width: 4),
+                  PrismIconButton(
+                    icon: CupertinoIcons.list_bullet,
+                    size: 19,
+                    color: queueOpen ? p.accent : p.textSecondary,
+                    onPressed: onToggleQueue,
+                  ),
+                  const SizedBox(width: 6),
+                  GestureDetector(
+                    onTap: () => ref.read(playbackProvider.notifier).togglePlayPause(),
+                    child: Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: p.playBtnBg,
+                        border: Border.all(color: p.border),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        isPlaying
+                            ? CupertinoIcons.pause_fill
+                            : CupertinoIcons.play_fill,
+                        color: p.playBtnFg,
+                        size: 18,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+    );
+  }
+}
+
+/// NetEase-style swipeable track strip: uses a continuous virtual PageView
+/// so dragging follows the finger 1:1 with zero mid-drag jumps, and only
+/// switches playback once the page settles on [ScrollEndNotification].
+class _MiniTrackPager extends ConsumerStatefulWidget {
+  const _MiniTrackPager();
+
+  @override
+  ConsumerState<_MiniTrackPager> createState() => _MiniTrackPagerState();
+}
+
+class _MiniTrackPagerState extends ConsumerState<_MiniTrackPager> {
+  static const int _kBase = 10000;
+
+  PageController? _ctrl;
+  int _settledPage = _kBase;
+  int _syncedIndex = -1;
+  int _syncedQueueLen = 0;
+  bool _programmatic = false;
+
+  int _indexForPage(int page, int queueLen) =>
+      ((page - _kBase) % queueLen + queueLen) % queueLen;
+
+  void _ensureController(int currentIndex, int queueLen) {
+    if (queueLen <= 1 || currentIndex < 0) return;
+    if (_ctrl == null) {
+      _settledPage = _kBase + currentIndex;
+      _syncedIndex = currentIndex;
+      _syncedQueueLen = queueLen;
+      _ctrl = PageController(initialPage: _settledPage);
+      return;
+    }
+    if (_syncedQueueLen != queueLen) {
+      _syncedQueueLen = queueLen;
+      _syncedIndex = currentIndex;
+      _settledPage = _kBase + currentIndex;
+      if (_ctrl!.hasClients) {
+        _programmatic = true;
+        _ctrl!.jumpToPage(_settledPage);
+        _programmatic = false;
+      }
+      return;
+    }
+    if (_syncedIndex != currentIndex) {
+      final oldIdx = _syncedIndex;
+      _syncedIndex = currentIndex;
+      // Pick the shortest direction around the ring so external next/prev
+      // animates smoothly in the matching direction.
+      var diff = currentIndex - oldIdx;
+      if (diff > queueLen ~/ 2) diff -= queueLen;
+      if (diff < -(queueLen ~/ 2)) diff += queueLen;
+      final targetPage = _settledPage + diff;
+      _settledPage = targetPage;
+      if (_ctrl!.hasClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _ctrl == null || !_ctrl!.hasClients) return;
+          final curPage = _ctrl!.page?.round() ?? _settledPage;
+          if (curPage == targetPage) return;
+          _programmatic = true;
+          if ((targetPage - curPage).abs() == 1) {
+            _ctrl!
+                .animateToPage(
+                  targetPage,
+                  duration: const Duration(milliseconds: 260),
+                  curve: Curves.easeOutCubic,
+                )
+                .whenComplete(() => _programmatic = false);
+          } else {
+            _ctrl!.jumpToPage(targetPage);
+            _programmatic = false;
+          }
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl?.dispose();
+    super.dispose();
+  }
+
+  void _onScrollEnd(int queueLen) {
+    if (_programmatic || _ctrl == null || !_ctrl!.hasClients || queueLen <= 1) {
+      return;
+    }
+    final page = _ctrl!.page?.round();
+    if (page == null || page == _settledPage) return;
+    final delta = page - _settledPage;
+    _settledPage = page;
+    final targetIdx = _indexForPage(page, queueLen);
+    _syncedIndex = targetIdx;
+    HapticFeedback.selectionClick();
+    final notifier = ref.read(playbackProvider.notifier);
+    if (delta == 1) {
+      unawaited(notifier.next());
+    } else if (delta == -1) {
+      unawaited(notifier.previous());
+    } else {
+      unawaited(notifier.selectQueueIndex(targetIdx));
+    }
+  }
+
+  Widget _buildTrackRow(
+    BuildContext context,
+    PrismPalette p,
+    MusicItem? item, {
+    required bool isCurrent,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: item == null
+          ? null
+          : () => pushFullScreen(context, const NowPlayingPage()),
+      child: Row(
+        children: [
+          ArtworkImage(url: item?.artwork, size: 46, radius: 10),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item?.title ?? 'PrismAura',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                if (isCurrent)
+                  _MiniTime(track: item)
+                else
+                  Text(
+                    item?.artist ?? '',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final queue = ref.watch(playbackProvider.select((s) => s.queue));
+    final currentIndex =
+        ref.watch(playbackProvider.select((s) => s.currentIndex));
+    final track = ref.watch(playbackProvider.select((s) => s.currentTrack));
+
+    if (track == null || queue.length <= 1 || currentIndex < 0) {
+      return _buildTrackRow(context, p, track, isCurrent: true);
+    }
+
+    _ensureController(currentIndex, queue.length);
+
+    return NotificationListener<ScrollEndNotification>(
+      onNotification: (n) {
+        if (n.metrics.axis == Axis.horizontal) {
+          _onScrollEnd(queue.length);
+        }
+        return false;
+      },
+      child: PageView.builder(
+        controller: _ctrl,
+        physics: const BouncingScrollPhysics(
+          parent: PageScrollPhysics(),
+        ),
+        itemCount: _kBase * 2,
+        itemBuilder: (context, page) {
+          final idx = _indexForPage(page, queue.length);
+          final item = queue[idx];
+          return _buildTrackRow(
+            context,
+            p,
+            item,
+            isCurrent: idx == currentIndex,
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _MiniTime extends ConsumerWidget {
+  const _MiniTime({required this.track});
+
+  final MusicItem? track;
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes;
+    final s = d.inSeconds % 60;
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    if (track == null) {
+      return Text(
+        '选择一首歌曲开始聆听',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11.5, color: p.textMuted),
+      );
+    }
+    final pos = ref.watch(playbackProvider.select((s) => s.position));
+    final dur = ref.watch(playbackProvider.select((s) => s.duration));
+    final activeQuality =
+        ref.watch(playbackProvider.select((s) => s.activeQuality));
+    final effective = dur > Duration.zero ? dur : (track!.duration ?? Duration.zero);
+    final display = effective > Duration.zero && pos > effective ? effective : pos;
+    final hasQuality =
+        activeQuality != null && activeQuality.trim().isNotEmpty;
+    final metaText = Text(
+      '${track!.artist}  ·  ${_fmt(display)} / ${_fmt(effective)}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(fontSize: 11.5, color: p.textMuted),
+    );
+    if (!hasQuality) return metaText;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        _MiniQualityBadge(quality: activeQuality),
+        const SizedBox(width: 6),
+        Expanded(child: metaText),
+      ],
+    );
+  }
+}
+
+class _MiniQualityBadge extends StatelessWidget {
+  const _MiniQualityBadge({required this.quality});
+
+  final String quality;
+
+  static String _shortLabel(String raw) {
+    final clean = raw.trim();
+    final kbps = QualityRanks.numericKbps(clean);
+    if (kbps != null) return '${kbps}k';
+    return switch (clean.toLowerCase()) {
+      'low' => 'LQ',
+      'standard' => '标准',
+      'high' => 'HQ',
+      'super' => 'SQ',
+      'flac' => 'FLAC',
+      'flac24bit' => '24-bit',
+      'hires' => 'Hi-Res',
+      'dolby' => 'Dolby',
+      'atmos' => 'Atmos',
+      'atmos_plus' => 'Atmos+',
+      'master' => 'Master',
+      _ => clean.length > 8 ? clean.substring(0, 8).toUpperCase() : clean.toUpperCase(),
+    };
+  }
+
+  static bool _isHiResOrLossless(String raw) {
+    final clean = raw.trim().toLowerCase();
+    final kbps = QualityRanks.numericKbps(clean);
+    if (kbps != null) return kbps >= 900;
+    return switch (clean) {
+      'super' ||
+      'flac' ||
+      'flac24bit' ||
+      'hires' ||
+      'dolby' ||
+      'atmos' ||
+      'atmos_plus' ||
+      'master' =>
+        true,
+      _ => false,
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final label = _shortLabel(quality);
+    final lossless = _isHiResOrLossless(quality);
+    final fg = lossless ? p.accent : p.textSecondary;
+    final bg = lossless
+        ? p.accent.withValues(alpha: p.isDark ? 0.18 : 0.11)
+        : p.textMuted.withValues(alpha: p.isDark ? 0.15 : 0.09);
+    final border = lossless
+        ? p.accent.withValues(alpha: p.isDark ? 0.42 : 0.30)
+        : p.textMuted.withValues(alpha: p.isDark ? 0.28 : 0.22);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: border, width: 0.7),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        softWrap: false,
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          height: 1.15,
+          letterSpacing: 0.2,
+          color: fg,
+        ),
+      ),
+    );
+  }
+}
+
+class _QueueSheet extends ConsumerStatefulWidget {
+  const _QueueSheet({required this.open});
+
+  final bool open;
+
+  @override
+  ConsumerState<_QueueSheet> createState() => _QueueSheetState();
+}
+
+class _QueueSheetState extends ConsumerState<_QueueSheet> {
+  static const double _itemExtent = 56.0;
+  final _scrollCtrl = ScrollController();
+
+  @override
+  void didUpdateWidget(covariant _QueueSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.open && !oldWidget.open) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollToCurrent() {
+    if (!mounted || !_scrollCtrl.hasClients) return;
+    final pb = ref.read(playbackProvider);
+    final idx = pb.currentIndex;
+    if (idx < 0 || idx >= pb.queue.length) return;
+    final pos = _scrollCtrl.position;
+    final viewport = pos.viewportDimension;
+    final target = (idx * _itemExtent - (viewport - _itemExtent) / 2)
+        .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _scrollCtrl.jumpTo(target);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final queue = ref.watch(playbackProvider.select((s) => s.queue));
+    final current = ref.watch(playbackProvider.select((s) => s.currentIndex));
+    final radar = ref.watch(playbackProvider.select((s) => s.isPersonalRadar));
+
+    return ClipRRect(
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      child: PrismFrostGlass(
+        showTopHairline: true,
+        child: Column(
+          children: [
+            const SizedBox(height: 8),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: p.textMuted.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 12, 10),
+              child: Row(
+                children: [
+                  Text(
+                    radar ? '私人雷达 (${queue.length})' : '播放队列 (${queue.length})',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Container(height: 0.5, color: p.border),
+            Expanded(
+              child: queue.isEmpty
+                  ? Center(
+                      child: Text('播放队列为空',
+                          style: TextStyle(fontSize: 13.5, color: p.textMuted)),
+                    )
+                  : ListView.builder(
+                      controller: _scrollCtrl,
+                      itemExtent: _itemExtent,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      itemCount: queue.length,
+                      itemBuilder: (context, i) {
+                        final item = queue[i];
+                        final active = i == current;
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => ref
+                              .read(playbackProvider.notifier)
+                              .selectQueueIndex(i),
+                          child: Container(
+                            alignment: Alignment.centerLeft,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: active
+                                  ? p.accent.withValues(alpha: p.isDark ? 0.16 : 0.10)
+                                  : const Color(0x00000000),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              children: [
+                                if (active) ...[
+                                  Icon(CupertinoIcons.waveform,
+                                      size: 14, color: p.accent),
+                                  const SizedBox(width: 8),
+                                ],
+                                Expanded(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: active
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                          color: active ? p.accent : p.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        item.artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                PrismIconButton(
+                                  icon: CupertinoIcons.xmark,
+                                  size: 14,
+                                  onPressed: () => ref
+                                      .read(playbackProvider.notifier)
+                                      .removeFromQueue(i),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

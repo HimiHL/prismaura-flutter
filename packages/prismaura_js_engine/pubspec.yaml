@@ -1,0 +1,26 @@
+name: prismaura_js_engine
+description: Cross-platform QuickJS/JSC plugin runtime implementing prismaura_core JsEngine with MusicFree + PrismAura v1 compatibility.
+version: 0.1.0
+publish_to: none
+
+resolution: workspace
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.27.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_js: ^0.8.5
+  prismaura_core:
+    path: ../prismaura_core
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  assets:
+    - assets/plugin-runtime.js

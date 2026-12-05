@@ -1,0 +1,13 @@
+name: prismaura_workspace
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+workspace:
+  - packages/prismaura_core
+  - packages/prismaura_js_engine
+  - packages/prismaura_storage
+  - packages/prismaura_player
+  - apps/prismaura_desktop
+  - apps/prismaura_mobile

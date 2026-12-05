@@ -1,0 +1,813 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:prismaura_core/prismaura_core.dart';
+
+import '../state/app_providers.dart';
+import '../theme/aurora_themes.dart';
+import '../widgets/prism_ui.dart';
+import '../widgets/qr_login_dialog.dart';
+
+class SettingsPage extends ConsumerStatefulWidget {
+  const SettingsPage({super.key});
+
+  @override
+  ConsumerState<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends ConsumerState<SettingsPage> {
+  int _tab = 0; // 0: 常规与外观, 1: 音源插件, 2: 音源订阅
+
+  Future<void> _importLocalJs() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['js'],
+      dialogTitle: '选择 MusicFree / PrismAura 插件 (.js)',
+    );
+    final path = result?.files.single.path;
+    if (path == null) return;
+    try {
+      final source = await File(path).readAsString();
+      final installed = await ref
+          .read(pluginsProvider.notifier)
+          .installFromSource(source);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content:
+                Text('已导入音源：${installed.platform} (${installed.meta.version})'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('导入插件失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _installFromUrl() async {
+    final ctrl = TextEditingController();
+    final url = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('从 URL 安装插件'),
+        content: SizedBox(
+          width: 440,
+          child: PrismTextField(
+            controller: ctrl,
+            hintText: 'https://example.com/plugin.js',
+          ),
+        ),
+        actions: [
+          PrismButton(
+              label: '取消', compact: true, onPressed: () => Navigator.pop(ctx)),
+          PrismButton(
+              label: '安装',
+              primary: true,
+              compact: true,
+              onPressed: () => Navigator.pop(ctx, ctrl.text)),
+        ],
+      ),
+    );
+    if (url == null || url.trim().isEmpty) return;
+    try {
+      final installed =
+          await ref.read(pluginsProvider.notifier).installFromUrl(url.trim());
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已安装音源：${installed.platform}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('安装失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _addSubscription() async {
+    final nameCtrl = TextEditingController();
+    final urlCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('添加音源订阅'),
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              PrismTextField(controller: nameCtrl, hintText: '订阅名称（可选）'),
+              const SizedBox(height: 10),
+              PrismTextField(
+                controller: urlCtrl,
+                hintText: '订阅 JSON 地址，如 https://example.com/plugins.json',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          PrismButton(
+              label: '取消',
+              compact: true,
+              onPressed: () => Navigator.pop(ctx, false)),
+          PrismButton(
+              label: '添加并同步',
+              primary: true,
+              compact: true,
+              onPressed: () => Navigator.pop(ctx, true)),
+        ],
+      ),
+    );
+    if (ok != true || urlCtrl.text.trim().isEmpty) return;
+    final rawUrl = urlCtrl.text.trim();
+    try {
+      if (rawUrl.toLowerCase().endsWith('.js')) {
+        final installed =
+            await ref.read(pluginsProvider.notifier).installFromUrl(rawUrl);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已安装音源插件：${installed.platform}')),
+          );
+        }
+        return;
+      }
+      final res = await ref
+          .read(pluginsProvider.notifier)
+          .addOrRefreshSubscription(nameCtrl.text, rawUrl);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content:
+                Text('订阅同步完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('订阅同步失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _exportBackup() async {
+    final json = ref.read(libraryProvider.notifier).exportBackupJson();
+    final savePath = await FilePicker.platform.saveFile(
+      dialogTitle: '导出 PrismAura 备份',
+      fileName: 'prismaura-backup.json',
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    if (savePath == null) return;
+    await File(savePath).writeAsString(json);
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('备份已导出到 $savePath')));
+    }
+  }
+
+  Future<void> _importBackup() async {
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: '选择 PrismAura 备份文件 (.json)',
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    final path = res?.files.single.path;
+    if (path == null) return;
+    try {
+      final raw = await File(path).readAsString();
+      ref.read(libraryProvider.notifier).importBackupJson(raw);
+      ref.read(settingsProvider.notifier).reloadFromStorage();
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('备份恢复成功')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('备份恢复失败：$e')));
+      }
+    }
+  }
+
+  void _openPluginConfig(InstalledPlugin plugin) {
+    final p = PrismPalette.of(context);
+    final controllers = <String, TextEditingController>{};
+    for (final v in plugin.meta.userVariables) {
+      controllers[v.key] =
+          TextEditingController(text: plugin.userVariables[v.key] ?? '');
+    }
+    if (plugin.meta.capabilities.accountInfo) {
+      ref.read(pluginsProvider.notifier).refreshAccountInfo(plugin.id);
+    }
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Consumer(
+        builder: (ctx, dialogRef, _) {
+          final account = dialogRef.watch(pluginsProvider).accounts[plugin.id];
+          return AlertDialog(
+            title: Text('${plugin.platform} 配置'),
+            content: SizedBox(
+              width: 500,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (plugin.meta.description.isNotEmpty) ...[
+                      Text(plugin.meta.description,
+                          style: TextStyle(color: p.textSecondary)),
+                      const SizedBox(height: 12),
+                    ],
+                    Text('支持能力',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: p.textMuted)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final label in plugin.meta.capabilities.labels)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(6),
+                              color: p.accent.withValues(alpha: 0.10),
+                            ),
+                            child: Text(label,
+                                style: TextStyle(
+                                    fontSize: 11, color: p.textPrimary)),
+                          ),
+                      ],
+                    ),
+                    if (plugin.meta.capabilities.accountInfo &&
+                        account != null) ...[
+                      const SizedBox(height: 14),
+                      PrismSurface(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          children: [
+                            account.profile?.avatar != null
+                                ? CircleAvatar(
+                                    backgroundImage:
+                                        NetworkImage(account.profile!.avatar!),
+                                  )
+                                : const CircleAvatar(
+                                    child: Icon(Icons.person_outline_rounded)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    account.profile?.nickname ??
+                                        '账号状态：${account.status.name}',
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        color: p.textPrimary),
+                                  ),
+                                  Text(
+                                    [
+                                      if (account.level != null) account.level!,
+                                      ...account.entitlements
+                                          .map((e) => '${e.name}(${e.status})'),
+                                      if (account.message != null)
+                                        account.message!,
+                                    ].join(' · '),
+                                    style: TextStyle(
+                                        fontSize: 12, color: p.textMuted),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '刷新账号状态',
+                              icon: const Icon(Icons.refresh_rounded, size: 18),
+                              onPressed: () => dialogRef
+                                  .read(pluginsProvider.notifier)
+                                  .refreshAccountInfo(plugin.id),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (plugin.meta.capabilities.loginQr) ...[
+                      const SizedBox(height: 12),
+                      PrismButton(
+                        icon: Icons.qr_code_scanner_rounded,
+                        label: '扫码登录该音源',
+                        compact: true,
+                        onPressed: () async {
+                          await showDialog<bool>(
+                            context: ctx,
+                            builder: (_) => QrLoginDialog(plugin: plugin),
+                          );
+                        },
+                      ),
+                    ],
+                    if (plugin.meta.userVariables.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      Text('音源变量配置',
+                          style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: p.textPrimary)),
+                      const SizedBox(height: 8),
+                      for (final v in plugin.meta.userVariables)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(v.name,
+                                  style: TextStyle(
+                                      fontSize: 12, color: p.textSecondary)),
+                              const SizedBox(height: 4),
+                              PrismTextField(
+                                controller: controllers[v.key]!,
+                                obscureText: v.isSensitive,
+                                hintText: v.hint ?? v.key,
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              PrismButton(
+                label: '清除 Cookie',
+                compact: true,
+                onPressed: () {
+                  ref
+                      .read(pluginsProvider.notifier)
+                      .clearPluginCookies(plugin.id);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已清除该插件 Cookie')));
+                },
+              ),
+              PrismButton(
+                label: '取消',
+                compact: true,
+                onPressed: () => Navigator.pop(ctx),
+              ),
+              PrismButton(
+                label: '保存',
+                primary: true,
+                compact: true,
+                onPressed: () {
+                  final nextVars = <String, String>{};
+                  controllers.forEach((k, c) => nextVars[k] = c.text.trim());
+                  ref
+                      .read(pluginsProvider.notifier)
+                      .updateUserVariables(plugin.id, nextVars);
+                  Navigator.pop(ctx);
+                },
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final pluginsState = ref.watch(pluginsProvider);
+    final settings = ref.watch(settingsProvider);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 20, 28, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text('音源与设置',
+                  style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary)),
+              const SizedBox(width: 20),
+              PrismPillTabs(
+                tabs: [
+                  '常规与外观',
+                  '音源插件 (${pluginsState.plugins.length})',
+                  '音源订阅 (${pluginsState.subscriptions.length})',
+                ],
+                selectedIndex: _tab,
+                onChanged: (idx) => setState(() => _tab = idx),
+              ),
+              const Spacer(),
+              if (pluginsState.busy)
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: p.accent),
+                      ),
+                      const SizedBox(width: 6),
+                      Text('同步中…',
+                          style: TextStyle(fontSize: 12, color: p.textMuted)),
+                    ],
+                  ),
+                ),
+              if (_tab != 0) ...[
+                PrismButton(
+                  icon: Icons.upload_file_rounded,
+                  label: '导入 .js',
+                  compact: true,
+                  onPressed: _importLocalJs,
+                ),
+                const SizedBox(width: 8),
+                PrismButton(
+                  icon: Icons.link_rounded,
+                  label: 'URL 安装',
+                  compact: true,
+                  onPressed: _installFromUrl,
+                ),
+                const SizedBox(width: 8),
+                PrismButton(
+                  icon: Icons.rss_feed_rounded,
+                  label: '添加订阅',
+                  primary: true,
+                  compact: true,
+                  onPressed: _addSubscription,
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 22),
+          Expanded(
+            child: switch (_tab) {
+              0 => _buildGeneralTab(settings, p),
+              1 => _buildPluginsTab(pluginsState, p),
+              _ => _buildSubscriptionsTab(pluginsState, p),
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGeneralTab(SettingsState settings, PrismPalette p) {
+    const qualityOptions = [
+      ('low', '流畅'),
+      ('standard', '标准'),
+      ('high', '高品质'),
+      ('super', '无损'),
+      ('flac', 'FLAC'),
+    ];
+    final qualityIndex = qualityOptions
+        .indexWhere((e) => e.$1 == settings.preferredQuality)
+        .clamp(0, qualityOptions.length - 1);
+
+    return ListView(
+      padding: const EdgeInsets.only(top: 6, bottom: 32, right: 8),
+      children: [
+        _SettingsSection(
+          title: '外观主题',
+          subtitle: '切换界面材质与明暗模式，立即生效',
+          trailing: PrismPillTabs(
+            tabs: [for (final t in AuroraThemeId.values) t.label],
+            selectedIndex: AuroraThemeId.values.indexOf(settings.themeId),
+            onChanged: (i) => ref
+                .read(settingsProvider.notifier)
+                .setTheme(AuroraThemeId.values[i]),
+          ),
+        ),
+        Divider(color: p.border, height: 1),
+        _SettingsSection(
+          title: '音质优先策略',
+          subtitle: '所选音质不可用时自动向下兼容至最高可用音质',
+          trailing: PrismPillTabs(
+            tabs: [for (final q in qualityOptions) q.$2],
+            selectedIndex: qualityIndex,
+            onChanged: (i) => ref
+                .read(settingsProvider.notifier)
+                .setPreferredQuality(qualityOptions[i].$1),
+          ),
+        ),
+        Divider(color: p.border, height: 1),
+        _SettingsSection(
+          title: '关闭主窗口时',
+          subtitle: '最小化到托盘后音乐将继续在后台播放，点击托盘图标可随时恢复',
+          trailing: PrismPillTabs(
+            tabs: const ['最小化到托盘', '直接退出'],
+            selectedIndex: settings.closeToTray ? 0 : 1,
+            onChanged: (i) =>
+                ref.read(settingsProvider.notifier).setCloseToTray(i == 0),
+          ),
+        ),
+        Divider(color: p.border, height: 1),
+        _SettingsSection(
+          title: '曲库数据备份与恢复',
+          subtitle: '导出或恢复喜欢列表、本机歌单、播放历史与偏好设置（不含登录凭据）',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              PrismButton(
+                icon: Icons.download_rounded,
+                label: '导出备份',
+                compact: true,
+                onPressed: _exportBackup,
+              ),
+              const SizedBox(width: 8),
+              PrismButton(
+                icon: Icons.restore_rounded,
+                label: '从备份恢复',
+                compact: true,
+                onPressed: _importBackup,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPluginsTab(PluginsState pluginsState, PrismPalette p) {
+    if (pluginsState.plugins.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.extension_outlined, size: 44, color: p.textMuted),
+            const SizedBox(height: 12),
+            Text(
+              '尚未安装音源插件，请点击右上角导入本地 .js 或添加订阅',
+              style: TextStyle(color: p.textSecondary),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return PrismSurface(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: ListView.separated(
+        itemCount: pluginsState.plugins.length,
+        separatorBuilder: (_, __) => Divider(color: p.border, indent: 16, endIndent: 16),
+        itemBuilder: (context, i) {
+          final plugin = pluginsState.plugins[i];
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: plugin.enabled
+                        ? const Color(0xFF22C55E)
+                        : p.textMuted.withValues(alpha: 0.4),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Text(
+                        plugin.platform,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: plugin.enabled ? p.textPrimary : p.textMuted,
+                        ),
+                      ),
+                      if (plugin.meta.isLxSource) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(5),
+                            color: p.chipActiveBg,
+                          ),
+                          child: Text(
+                            'LX',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: p.chipActiveFg,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (plugin.meta.version.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Text('v${plugin.meta.version}',
+                            style: TextStyle(fontSize: 12, color: p.textMuted)),
+                      ],
+                      if (plugin.meta.author.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            plugin.meta.author,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: p.textMuted),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                Text(
+                  plugin.meta.isLxSource
+                      ? plugin.meta.safeLxSources
+                          .map(friendlySourceLabel)
+                          .join(' / ')
+                      : '${plugin.meta.capabilities.labels.length} 项能力',
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
+                ),
+                const SizedBox(width: 12),
+                if (plugin.meta.capabilities.loginQr)
+                  IconButton(
+                    tooltip: '扫码登录',
+                    icon: Icon(Icons.qr_code_scanner_rounded,
+                        size: 17, color: p.textSecondary),
+                    onPressed: () => showDialog<bool>(
+                      context: context,
+                      builder: (_) => QrLoginDialog(plugin: plugin),
+                    ),
+                  ),
+                IconButton(
+                  tooltip: '详情与配置',
+                  icon: Icon(Icons.tune_rounded,
+                      size: 17, color: p.textSecondary),
+                  onPressed: () => _openPluginConfig(plugin),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: PrismSwitch(
+                    value: plugin.enabled,
+                    onChanged: (v) => ref
+                        .read(pluginsProvider.notifier)
+                        .setEnabled(plugin.id, v),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '移除插件',
+                  icon: Icon(Icons.delete_outline_rounded,
+                      size: 17, color: p.textMuted),
+                  onPressed: () => ref
+                      .read(pluginsProvider.notifier)
+                      .deletePlugin(plugin.id),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildSubscriptionsTab(PluginsState pluginsState, PrismPalette p) {
+    if (pluginsState.subscriptions.isEmpty) {
+      return Center(
+        child: Text('暂无音源订阅，点击右上角「添加订阅」',
+            style: TextStyle(color: p.textSecondary)),
+      );
+    }
+
+    return PrismSurface(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: ListView.separated(
+        itemCount: pluginsState.subscriptions.length,
+        separatorBuilder: (_, __) => Divider(color: p.border, indent: 16, endIndent: 16),
+        itemBuilder: (context, i) {
+          final sub = pluginsState.subscriptions[i];
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(sub.name,
+                          style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: p.textPrimary)),
+                      const SizedBox(height: 2),
+                      Text(sub.url,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: p.textMuted)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '同步更新订阅',
+                  icon: Icon(Icons.sync_rounded,
+                      size: 18, color: p.textSecondary),
+                  onPressed: () => ref
+                      .read(pluginsProvider.notifier)
+                      .addOrRefreshSubscription(
+                        sub.name,
+                        sub.url,
+                        existingId: sub.id,
+                      ),
+                ),
+                IconButton(
+                  tooltip: '删除订阅及关联插件',
+                  icon: Icon(Icons.delete_outline_rounded,
+                      size: 18, color: p.textMuted),
+                  onPressed: () => ref
+                      .read(pluginsProvider.notifier)
+                      .deleteSubscription(sub.id),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SettingsSection extends StatelessWidget {
+  const _SettingsSection({
+    required this.title,
+    required this.subtitle,
+    required this.trailing,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 22),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final narrow = constraints.maxWidth < 680;
+          final header = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                subtitle,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: p.textMuted,
+                  height: 1.4,
+                ),
+              ),
+            ],
+          );
+
+          if (narrow) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                header,
+                const SizedBox(height: 14),
+                trailing,
+              ],
+            );
+          }
+
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(child: header),
+              const SizedBox(width: 24),
+              trailing,
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
