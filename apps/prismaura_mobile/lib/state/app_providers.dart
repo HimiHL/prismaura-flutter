@@ -538,13 +538,18 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   bool _fetchingRadar = false;
   int _playToken = 0;
   int _handledCompleteToken = -1;
-  int _retriedErrorToken = -1;
+  String? _retriedErrorTrackKey;
+  int _retriedErrorCount = 0;
   bool _userPaused = false;
   bool _wasPlaying = false;
   bool _switching = false;
   bool _hasOpenedCurrentTrack = false;
-  int _lastSnapshotSaveMs = 0;
+  int _lastPositionUiMs = 0;
+  int _lastBufferUiMs = 0;
   int _lastRepeatSeekMs = 0;
+  int _trackOpenedAtMs = 0;
+  int _lastPreEofRefreshToken = -1;
+  Duration _expectedStartPos = Duration.zero;
   int _suppressBufferUntilMs = 0;
   // Ephemeral in-memory prefetch pool (max 6 adjacent tracks, 3 min TTL, never persisted).
   final Map<String, ({MediaSource source, int expiresAtMs})> _prefetchPool = {};
@@ -584,6 +589,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }
 
     _subs.add(_player.playingStream.listen((playing) {
+      if (_switching) {
+        if (playing && !_userPaused) {
+          _wasPlaying = true;
+          state = state.copyWith(isPlaying: true, isBuffering: false);
+        }
+        return;
+      }
       final stoppedNaturally = _wasPlaying && !playing && !_userPaused;
       _wasPlaying = playing;
       state = state.copyWith(
@@ -608,8 +620,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }));
     _subs.add(_player.positionStream.listen((pos) {
       if (_switching) return;
-      state = state.copyWith(position: pos);
       final now = DateTime.now().millisecondsSinceEpoch;
+
+      // Reject stale position ticks from the previous track for 700ms after opening
+      // a new track from 0:00.
+      if (_expectedStartPos == Duration.zero &&
+          now - _trackOpenedAtMs < 700 &&
+          pos > const Duration(seconds: 3)) {
+        return;
+      }
 
       // Seamless zero-reload single-track repeat: seek back to 0:00 from mpv's
       // in-memory back-buffer 350ms BEFORE EOF so libmpv never tears down the stream!
@@ -624,16 +643,36 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         return;
       }
 
-      if (now - _lastSnapshotSaveMs >= 5000 && state.isPlaying) {
-        _lastSnapshotSaveMs = now;
-        _saveSnapshot();
+      // 15s before EOF: ensure the +1 next track has a fresh signed URL.
+      if (_queue.order != PlaybackOrder.repeatOne &&
+          state.isPlaying &&
+          state.duration > const Duration(seconds: 25) &&
+          pos >= state.duration - const Duration(seconds: 15) &&
+          _lastPreEofRefreshToken != _playToken) {
+        _lastPreEofRefreshToken = _playToken;
+        unawaited(_refreshImmediateNextIfStale(_playToken));
+      }
+
+      // Throttle UI state updates to ~4Hz (250ms) and avoid periodic SQLite writes
+      // during continuous playback (saves battery, CPU & flash I/O on mobile).
+      if (now - _lastPositionUiMs >= 250 ||
+          (pos - state.position).abs() >= const Duration(seconds: 1)) {
+        _lastPositionUiMs = now;
+        state = state.copyWith(position: pos);
       }
     }));
     _subs.add(_player.bufferStream.listen((buf) {
       if (_switching) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - _lastBufferUiMs < 1000 &&
+          (buf - state.buffered).abs() < const Duration(seconds: 2)) {
+        return;
+      }
+      _lastBufferUiMs = now;
       state = state.copyWith(buffered: buf);
     }));
     _subs.add(_player.durationStream.listen((dur) {
+      if (_switching) return;
       if (dur > Duration.zero) {
         state = state.copyWith(duration: dur);
       } else if (_wasPlaying && !_userPaused && state.position.inSeconds >= 3) {
@@ -645,21 +684,36 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       state = state.copyWith(volume: vol);
     }));
     _subs.add(_player.errorStream.listen((err) {
-      if (err.trim().isEmpty) return;
-      debugPrint('[PrismAura Playback] player error: $err');
-      // Auto-heal expired cached signed URLs once per track play attempt.
-      if (_retriedErrorToken != _playToken && _queue.currentTrack != null) {
-        _retriedErrorToken = _playToken;
-        debugPrint('[PrismAura Playback] retrying with forceRefresh=true');
-        unawaited(_playCurrent(forceRefresh: true, resumePos: state.position));
+      final msg = err.trim();
+      if (msg.isEmpty) return;
+      // Ignore benign FFmpeg AVERROR_EXIT (0xdfb9b0bb) emitted on track switch / seek.
+      if (_switching ||
+          msg.contains('0xdfb9b0bb') ||
+          msg.contains('AVERROR_EXIT')) {
+        debugPrint('[PrismAura Playback] ignored benign mpv abort: $msg');
         return;
+      }
+      debugPrint('[PrismAura Playback] player error: $msg');
+      final cur = _queue.currentTrack;
+      if (cur != null) {
+        if (_retriedErrorTrackKey != cur.key) {
+          _retriedErrorTrackKey = cur.key;
+          _retriedErrorCount = 0;
+        }
+        if (_retriedErrorCount < 1) {
+          _retriedErrorCount++;
+          debugPrint('[PrismAura Playback] retrying once with forceRefresh=true');
+          unawaited(_playCurrent(forceRefresh: true, resumePos: state.position));
+          return;
+        }
       }
       state = state.copyWith(
         isBuffering: false,
-        errorMessage: '播放器错误：$err',
+        errorMessage: '播放器错误：$msg',
       );
     }));
     _subs.add(_player.completedStream.listen((completed) {
+      if (_switching) return;
       if (completed) {
         _onTrackEnded();
       }
@@ -810,6 +864,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       await _playCurrent(resumePos: state.position);
     } else {
       _userPaused = state.isPlaying;
+      if (_userPaused) {
+        _saveSnapshot();
+      }
       await _player.playOrPause();
     }
   }
@@ -897,6 +954,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _wasPlaying = false;
     _switching = true;
     _hasOpenedCurrentTrack = false;
+    if (!forceRefresh) {
+      _retriedErrorTrackKey = null;
+      _retriedErrorCount = 0;
+    }
 
     final preferredQuality = _ref.read(settingsProvider).preferredQuality;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1021,16 +1082,6 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       if (token != _playToken) return;
 
-      // On forceRefresh (e.g. primary URL failed to decode), try matching enabled LX sources first.
-      if (source == null && forceRefresh) {
-        source = await _tryLxSourceResolution(
-          track,
-          preferredQuality,
-          forceRefresh: true,
-        );
-      }
-      if (token != _playToken) return;
-
       if (source == null && primaryPlugin != null && primaryPlugin.enabled) {
         debugPrint(
           '[PrismAura Playback] resolving "${track.title}" via ${primaryPlugin.platform} (pref=$preferredQuality)',
@@ -1051,14 +1102,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       if (token != _playToken) return;
 
-      // Automatic exact-ID resolution via enabled 洛雪 LX custom sources (tx/wy/kg/kw/mg).
-      if (source == null && !forceRefresh) {
-        source = await _tryLxSourceResolution(
-          track,
-          preferredQuality,
-          forceRefresh: forceRefresh,
-        );
-      }
+      // Automatic exact-ID fallback via enabled 洛雪 LX custom sources (tx/wy/kg/kw/mg).
+      source ??= await _tryLxSourceResolution(
+        track,
+        preferredQuality,
+        forceRefresh: forceRefresh,
+      );
       if (token != _playToken) return;
 
       // Bounded automatic source recovery across up to 2 other enabled plugins (10s max).
@@ -1084,8 +1133,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       debugPrint(
         '[PrismAura Playback] opening url=${source.url} quality=${source.quality} ekey=${source.ekey != null} cek=${source.cek != null} headers=${source.effectiveHeaders.keys.toList()}',
       );
-      state = state.copyWith(activeQuality: source.quality ?? preferredQuality);
-      _switching = false;
+      _expectedStartPos = resumePos ?? Duration.zero;
+      _trackOpenedAtMs = DateTime.now().millisecondsSinceEpoch;
+      state = state.copyWith(
+        activeQuality: source.quality ?? preferredQuality,
+        position: _expectedStartPos,
+      );
       await _player.playAudioSource(
         source,
         startPosition: resumePos,
@@ -1093,8 +1146,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       );
       if (token != _playToken) return;
       _hasOpenedCurrentTrack = true;
+      _switching = false;
       if (_userPaused) {
         await _player.pause();
+        _wasPlaying = false;
+        state = state.copyWith(isPlaying: false, isBuffering: false);
+      } else {
+        await _player.play();
+        _wasPlaying = true;
+        state = state.copyWith(isPlaying: true, isBuffering: false);
       }
 
       // Prioritize prefetching next 3 + prev 2 BEFORE lyrics on the background Isolate!
@@ -1145,7 +1205,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
               preferredQuality: preferredQuality,
               forceRefresh: forceRefresh,
             )
-            .timeout(const Duration(seconds: 10));
+            .timeout(const Duration(seconds: 6));
         if (src != null && src.url.isNotEmpty) {
           debugPrint(
             '[PrismAura Playback] resolved via LX "${lx.platform}" -> quality=${src.quality}',
@@ -1261,10 +1321,14 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
   void _putPrefetchPool(String poolKey, MediaSource source) {
     _prefetchPool.remove(poolKey);
+    final isShortTtlCdn = source.url.toLowerCase().contains('kuwo.cn');
+    final int ttlSec = source.maxAge != null && source.maxAge! > 0
+        ? source.maxAge!.clamp(30, 600).toInt()
+        : (isShortTtlCdn ? 50 : 120);
     _prefetchPool[poolKey] = (
       source: source,
       expiresAtMs: DateTime.now()
-          .add(const Duration(minutes: 3))
+          .add(Duration(seconds: ttlSec))
           .millisecondsSinceEpoch,
     );
     if (_prefetchPool.length > 6) {
@@ -1287,6 +1351,42 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       while (_prefetchPool.length > 6) {
         _prefetchPool.remove(_prefetchPool.keys.first);
       }
+    }
+  }
+
+  Future<void> _refreshImmediateNextIfStale(int token) async {
+    final adj = _queue.adjacentIndices(nextCount: 1, prevCount: 0);
+    if (adj.isEmpty) return;
+    final nextIdx = adj.first;
+    final tracks = _queue.tracks;
+    if (nextIdx < 0 || nextIdx >= tracks.length) return;
+    final nextTrack = tracks[nextIdx];
+    final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+    final poolKey = '${nextTrack.key}|$preferredQuality';
+    final existing = _prefetchPool[poolKey];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (existing != null && existing.expiresAtMs - now > 25000) return;
+    if (_inflightPrefetch.containsKey(poolKey)) return;
+
+    final plugin = _ref.read(pluginsProvider).byId(nextTrack.pluginId);
+    if (plugin == null || !plugin.enabled) return;
+    debugPrint('[PrismAura Prefetch] pre-EOF refresh +1 "${nextTrack.title}"');
+    final future = _manager.getMediaSource(
+      plugin,
+      nextTrack,
+      preferredQuality: preferredQuality,
+      forceRefresh: true,
+      background: true,
+    );
+    _inflightPrefetch[poolKey] = future;
+    try {
+      final src = await future;
+      if (src != null && src.url.isNotEmpty && token == _playToken) {
+        _putPrefetchPool(poolKey, src);
+      }
+    } catch (_) {
+    } finally {
+      _inflightPrefetch.remove(poolKey);
     }
   }
 

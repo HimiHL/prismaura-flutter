@@ -20,9 +20,17 @@ class ArtworkImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final clean = url?.trim() ?? '';
+    var clean = url?.trim() ?? '';
+    if (clean.startsWith('//')) clean = 'https:$clean';
+    if (clean.contains('music.126.net/') && clean.contains('imageView=')) {
+      final qIdx = clean.indexOf('?');
+      if (qIdx > 0) clean = '${clean.substring(0, qIdx)}?param=400y400';
+    }
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
     final decodePx = (size * dpr).round().clamp(48, 800);
+    final headers = (clean.contains('126.net') || clean.contains('163.com'))
+        ? const {'Referer': 'https://music.163.com/'}
+        : null;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
@@ -32,6 +40,7 @@ class ArtworkImage extends StatelessWidget {
         child: clean.startsWith('http')
             ? Image.network(
                 clean,
+                headers: headers,
                 fit: BoxFit.cover,
                 cacheWidth: decodePx,
                 gaplessPlayback: true,
@@ -45,7 +54,10 @@ class ArtworkImage extends StatelessWidget {
                     child: child,
                   );
                 },
-                errorBuilder: (_, __, ___) => _placeholder(cs),
+                errorBuilder: (_, err, __) {
+                  debugPrint('[PrismAura Artwork] failed url=$clean err=$err');
+                  return _placeholder(cs);
+                },
               )
             : _placeholder(cs),
       ),

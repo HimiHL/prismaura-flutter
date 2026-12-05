@@ -14,6 +14,7 @@ import '../pages/mv_player_page.dart';
 import '../pages/now_playing_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
+import '../services/desktop_media_controls_service.dart';
 import '../services/desktop_tray_service.dart';
 import '../state/app_providers.dart';
 import '../theme/aurora_themes.dart';
@@ -31,6 +32,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   int _navIndex = 0;
   bool _showQueueDrawer = false;
   DesktopTrayService? _trayService;
+  DesktopMediaControlsService? _mediaControls;
 
   static const _pages = [
     DiscoverPage(),
@@ -44,6 +46,37 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+
+    final mediaControls = DesktopMediaControlsService(
+      onPlay: () {
+        if (!ref.read(playbackProvider).isPlaying) {
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+      },
+      onPause: () {
+        if (ref.read(playbackProvider).isPlaying) {
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+      },
+      onTogglePlayPause: () =>
+          ref.read(playbackProvider.notifier).togglePlayPause(),
+      onNext: () => ref.read(playbackProvider.notifier).next(),
+      onPrev: () => ref.read(playbackProvider.notifier).previous(),
+    );
+    _mediaControls = mediaControls;
+    unawaited(mediaControls.init().then((_) {
+      if (!mounted) return;
+      final pb = ref.read(playbackProvider);
+      final t = pb.currentTrack;
+      mediaControls.updatePlayback(
+        title: t?.title,
+        artist: t?.artist,
+        album: t?.album,
+        artwork: t?.artwork,
+        isPlaying: pb.isPlaying,
+      );
+    }));
+
     final tray = DesktopTrayService(
       shouldCloseToTray: () => ref.read(settingsProvider).closeToTray,
       onTogglePlayPause: () =>
@@ -51,6 +84,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       onPrev: () => ref.read(playbackProvider.notifier).previous(),
       onNext: () => ref.read(playbackProvider.notifier).next(),
       onBeforeQuit: () async {
+        await _mediaControls?.dispose();
         await ref.read(playerEngineProvider).dispose();
         await ref.read(jsEngineProvider).dispose();
       },
@@ -69,6 +103,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   @override
   void dispose() {
+    unawaited(_mediaControls?.dispose());
     _trayService?.disposeTray();
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     super.dispose();
@@ -84,6 +119,36 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     final isCtrl = HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
     final key = event.logicalKey;
+
+    // Hardware media keys when window is focused (on Windows, SMTC handles them globally
+    // so skip here to avoid double-triggering Next/Prev/PlayPause).
+    if (!Platform.isWindows) {
+      if (key == LogicalKeyboardKey.mediaPlayPause) {
+        ref.read(playbackProvider.notifier).togglePlayPause();
+        return true;
+      }
+      if (key == LogicalKeyboardKey.mediaPlay) {
+        if (!ref.read(playbackProvider).isPlaying) {
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+        return true;
+      }
+      if (key == LogicalKeyboardKey.mediaPause ||
+          key == LogicalKeyboardKey.mediaStop) {
+        if (ref.read(playbackProvider).isPlaying) {
+          ref.read(playbackProvider.notifier).togglePlayPause();
+        }
+        return true;
+      }
+      if (key == LogicalKeyboardKey.mediaTrackNext) {
+        ref.read(playbackProvider.notifier).next();
+        return true;
+      }
+      if (key == LogicalKeyboardKey.mediaTrackPrevious) {
+        ref.read(playbackProvider.notifier).previous();
+        return true;
+      }
+    }
 
     if (key == LogicalKeyboardKey.escape && _showQueueDrawer) {
       setState(() => _showQueueDrawer = false);
@@ -116,16 +181,31 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   @override
   Widget build(BuildContext context) {
-    // Sync tray tooltip & play/pause label only when track or playing state changes (0 overhead at 10Hz).
-    ref.listen<(String?, String?, bool)>(
+    // Sync tray & Windows SMTC only when track metadata or playing state changes (0 overhead at 4Hz).
+    ref.listen<(String?, String?, String?, String?, bool)>(
       playbackProvider.select(
-        (s) => (s.currentTrack?.title, s.currentTrack?.artist, s.isPlaying),
+        (s) => (
+          s.currentTrack?.title,
+          s.currentTrack?.artist,
+          s.currentTrack?.album,
+          s.currentTrack?.artwork,
+          s.isPlaying,
+        ),
       ),
-      (_, next) => _trayService?.updatePlayback(
-        trackTitle: next.$1,
-        artist: next.$2,
-        isPlaying: next.$3,
-      ),
+      (_, next) {
+        _trayService?.updatePlayback(
+          trackTitle: next.$1,
+          artist: next.$2,
+          isPlaying: next.$5,
+        );
+        _mediaControls?.updatePlayback(
+          title: next.$1,
+          artist: next.$2,
+          album: next.$3,
+          artwork: next.$4,
+          isPlaying: next.$5,
+        );
+      },
     );
 
     // Only watch errorMessage here — ZERO 10Hz rebuilds of sidebar or pages!
@@ -332,6 +412,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                     child: IgnorePointer(
                       ignoring: !_showQueueDrawer,
                       child: _QueuePanel(
+                        isOpen: _showQueueDrawer,
                         onClose: () =>
                             setState(() => _showQueueDrawer = false),
                       ),
@@ -365,19 +446,79 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       );
 }
 
-class _QueuePanel extends ConsumerWidget {
-  const _QueuePanel({required this.onClose});
+class _QueuePanel extends ConsumerStatefulWidget {
+  const _QueuePanel({
+    required this.isOpen,
+    required this.onClose,
+  });
 
+  final bool isOpen;
   final VoidCallback onClose;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_QueuePanel> createState() => _QueuePanelState();
+}
+
+class _QueuePanelState extends ConsumerState<_QueuePanel> {
+  static const double _rowExtent = 58.0;
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _QueuePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isOpen && widget.isOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _anchorToCurrent(animate: false);
+      });
+    }
+  }
+
+  void _anchorToCurrent({bool animate = true}) {
+    if (!mounted || !_scrollController.hasClients) return;
+    final pb = ref.read(playbackProvider);
+    final idx = pb.currentIndex;
+    if (idx < 0 || idx >= pb.queue.length) return;
+    final pos = _scrollController.position;
+    final target = (idx * _rowExtent - pos.viewportDimension * 0.35)
+        .clamp(0.0, pos.maxScrollExtent);
+    if (animate) {
+      _scrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      _scrollController.jumpTo(target);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<int>(
+      playbackProvider.select((s) => s.currentIndex),
+      (_, __) {
+        if (widget.isOpen) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _anchorToCurrent(animate: true);
+          });
+        }
+      },
+    );
+
     final p = PrismPalette.of(context);
     final queue = ref.watch(playbackProvider.select((s) => s.queue));
     final currentIndex =
         ref.watch(playbackProvider.select((s) => s.currentIndex));
     final isRadar =
         ref.watch(playbackProvider.select((s) => s.isPersonalRadar));
+    final prefetchedKeys =
+        ref.watch(playbackProvider.select((s) => s.prefetchedTrackKeys));
 
     return PrismFrostLayer(
       sigma: 24,
@@ -398,54 +539,64 @@ class _QueuePanel extends ConsumerWidget {
             ),
           ],
         ),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
-            child: Row(
-              children: [
-                Text(
-                  isRadar
-                      ? '私人雷达 (${queue.length})'
-                      : '播放队列 (${queue.length})',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.textPrimary,
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  icon: Icon(Icons.close_rounded, size: 16, color: p.textMuted),
-                  onPressed: onClose,
-                ),
-              ],
-            ),
-          ),
-          Divider(color: p.border),
-          Expanded(
-            child: queue.isEmpty
-                ? Center(
-                    child: Text('播放队列为空',
-                        style: TextStyle(fontSize: 13, color: p.textMuted)),
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    itemCount: queue.length,
-                    itemBuilder: (context, i) => _QueueRow(
-                      item: queue[i],
-                      isCurrent: i == currentIndex,
-                      onTap: () => ref
-                          .read(playbackProvider.notifier)
-                          .selectQueueIndex(i),
-                      onRemove: () => ref
-                          .read(playbackProvider.notifier)
-                          .removeFromQueue(i),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+              child: Row(
+                children: [
+                  Text(
+                    isRadar
+                        ? '私人雷达 (${queue.length})'
+                        : '播放队列 (${queue.length})',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary,
                     ),
                   ),
-          ),
-        ],
-      ),
+                  const Spacer(),
+                  if (currentIndex >= 0 && currentIndex < queue.length)
+                    IconButton(
+                      tooltip: '定位当前播放',
+                      icon: Icon(Icons.my_location_rounded,
+                          size: 15, color: p.textMuted),
+                      onPressed: () => _anchorToCurrent(animate: true),
+                    ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, size: 16, color: p.textMuted),
+                    onPressed: widget.onClose,
+                  ),
+                ],
+              ),
+            ),
+            Divider(color: p.border),
+            Expanded(
+              child: queue.isEmpty
+                  ? Center(
+                      child: Text('播放队列为空',
+                          style: TextStyle(fontSize: 13, color: p.textMuted)),
+                    )
+                  : ListView.builder(
+                      controller: _scrollController,
+                      itemExtent: _rowExtent,
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      itemCount: queue.length,
+                      itemBuilder: (context, i) => _QueueRow(
+                        item: queue[i],
+                        isCurrent: i == currentIndex,
+                        isPrefetched: prefetchedKeys.contains(queue[i].key),
+                        onTap: () => ref
+                            .read(playbackProvider.notifier)
+                            .selectQueueIndex(i),
+                        onRemove: () => ref
+                            .read(playbackProvider.notifier)
+                            .removeFromQueue(i),
+                      ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -509,14 +660,16 @@ class _BottomDock extends ConsumerWidget {
                 final effectiveDur = dur > Duration.zero
                     ? dur
                     : (track?.duration ?? Duration.zero);
-                return PrismSeekSlider(
-                  position: pos,
-                  buffered: buf,
-                  duration: effectiveDur,
-                  isLoading: loading,
-                  enabled: track != null,
-                  onSeek: (d) =>
-                      seekRef.read(playbackProvider.notifier).seek(d),
+                return RepaintBoundary(
+                  child: PrismSeekSlider(
+                    position: pos,
+                    buffered: buf,
+                    duration: effectiveDur,
+                    isLoading: loading,
+                    enabled: track != null,
+                    onSeek: (d) =>
+                        seekRef.read(playbackProvider.notifier).seek(d),
+                  ),
                 );
               },
             ),
@@ -856,12 +1009,14 @@ class _QueueRow extends StatefulWidget {
   const _QueueRow({
     required this.item,
     required this.isCurrent,
+    required this.isPrefetched,
     required this.onTap,
     required this.onRemove,
   });
 
   final MusicItem item;
   final bool isCurrent;
+  final bool isPrefetched;
   final VoidCallback onTap;
   final VoidCallback onRemove;
 
@@ -932,6 +1087,34 @@ class _QueueRowState extends State<_QueueRow> {
                     ],
                   ),
                 ),
+                if (widget.isPrefetched && !widget.isCurrent)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6, right: 2),
+                    child: Tooltip(
+                      message: '已预解析播放地址',
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 5,
+                            height: 5,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Color(0xFF22C55E),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '已预载',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: p.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 IconButton(
                   icon: Icon(Icons.close_rounded,
                       size: 14, color: _hover ? p.textPrimary : p.textMuted),

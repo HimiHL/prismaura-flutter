@@ -780,24 +780,30 @@ class PrismTextField extends StatelessWidget {
             const SizedBox(width: 9),
           ],
           Expanded(
-            child: TextField(
-              controller: controller,
-              obscureText: obscureText,
-              onSubmitted: onSubmitted,
-              textAlignVertical: TextAlignVertical.center,
-              style: TextStyle(
-                fontSize: 13.5,
-                height: 1.25,
-                color: p.textPrimary,
-              ),
-              decoration: InputDecoration(
-                isCollapsed: true,
-                border: InputBorder.none,
-                hintText: hintText,
-                hintStyle: TextStyle(
-                  fontSize: 13,
-                  height: 1.25,
-                  color: p.textMuted,
+            child: Center(
+              child: Transform.translate(
+                // Measured pixel diff on Windows Noto Sans SC: text center is +5.0px below box/icon center.
+                offset: Offset(0, Platform.isWindows ? -5.0 : 0.0),
+                child: TextField(
+                  controller: controller,
+                  obscureText: obscureText,
+                  onSubmitted: onSubmitted,
+                  maxLines: 1,
+                  textAlignVertical: TextAlignVertical.center,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    color: p.textPrimary,
+                  ),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    contentPadding: EdgeInsets.zero,
+                    border: InputBorder.none,
+                    hintText: hintText,
+                    hintStyle: TextStyle(
+                      fontSize: 13.5,
+                      color: p.textMuted,
+                    ),
+                  ),
                 ),
               ),
             ),

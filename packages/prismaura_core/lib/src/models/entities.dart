@@ -361,11 +361,15 @@ class RemoteEntity {
           ]) ??
           '未命名',
       artist: _nonEmpty(json['artist']?.toString()),
-      artwork: _firstNonEmpty([
+      artwork: _normalizeImageUrl(_firstNonEmpty([
         json['artwork']?.toString(),
         json['coverImg']?.toString(),
+        json['coverImgUrl']?.toString(),
+        json['picUrl']?.toString(),
+        json['pic']?.toString(),
+        json['img']?.toString(),
         json['avatar']?.toString(),
-      ]),
+      ])),
       description: _nonEmpty(json['description']?.toString()),
       date: _firstNonEmpty([
         json['date']?.toString(),
@@ -636,6 +640,20 @@ String decodeHtmlEntities(String input) {
         : m.group(0)!;
   });
   return out;
+}
+
+String? _normalizeImageUrl(String? raw) {
+  if (raw == null) return null;
+  var s = raw.trim();
+  if (s.isEmpty) return null;
+  if (s.startsWith('//')) s = 'https:$s';
+  // NetEase NOS chained `?imageView=...%7Cwatermark...` URLs return 403 in Dart HttpClient
+  // and add watermarks; replace with clean 400x400 `?param=400y400`.
+  if (s.contains('music.126.net/') && s.contains('imageView=')) {
+    final qIdx = s.indexOf('?');
+    if (qIdx > 0) s = '${s.substring(0, qIdx)}?param=400y400';
+  }
+  return s;
 }
 
 String? _nonEmpty(String? s) {

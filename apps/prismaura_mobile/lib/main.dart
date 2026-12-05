@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/rendering.dart';
@@ -14,7 +15,17 @@ import 'theme/aurora_themes.dart';
 import 'widgets/prism_splash_overlay.dart';
 import 'widgets/prism_ui.dart';
 
+class _PrismHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return super.createHttpClient(context)
+      ..userAgent =
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
+  }
+}
+
 Future<void> main() async {
+  HttpOverrides.global = _PrismHttpOverrides();
   WidgetsFlutterBinding.ensureInitialized();
   PaintingBinding.instance.imageCache
     ..maximumSize = kImageCacheEntries

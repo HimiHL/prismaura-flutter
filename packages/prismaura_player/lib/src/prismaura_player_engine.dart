@@ -101,25 +101,12 @@ class PrismauraPlayerEngine {
 
   bool isHeadCached(String url) => _proxy.headCache.contains(url);
 
-  static bool _canRouteThroughProxy(String url) {
-    final lower = url.toLowerCase();
-    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-      return false;
-    }
-    if (lower.startsWith('http://127.0.0.1') ||
-        lower.startsWith('http://localhost')) {
-      return false;
-    }
-    if (lower.contains('.m3u8') || lower.contains('.mpd')) {
-      return false;
-    }
-    return true;
-  }
-
-  /// Prefetches the first ~512 KiB (~10-15s) of [source] into bounded RAM cache
-  /// so switching to this track starts with zero network latency.
+  /// Prefetches the first ~512 KiB into bounded RAM cache for QMC2-proxied tracks.
+  /// Direct unencrypted streams open straight in libmpv for lowest CPU & best FLAC/seek reliability.
   Future<bool> prefetchAudioHead(MediaSource source) {
-    if (source.url.isEmpty || (source.cek != null && source.cek!.isNotEmpty)) {
+    if (source.url.isEmpty ||
+        source.ekey == null ||
+        source.ekey!.trim().isEmpty) {
       return Future.value(false);
     }
     return _proxy.headCache.prefetch(
@@ -160,17 +147,6 @@ class PrismauraPlayerEngine {
       final hexKey = CencKey.toHex(source.cek!);
       await _setMpvProperty(native, 'demuxer-lavf-o', 'decryption_key=$hexKey');
       _hadCencKey = true;
-    } else if (_canRouteThroughProxy(source.url)) {
-      // Route direct HTTP(S) audio streams through LocalAudioStreamProxy
-      // (skipping HLS/DASH manifests like .m3u8/.mpd and loopback URLs):
-      // - If head-cached: serves first 512 KiB at 0ms from RAM + parallel upstream tail
-      // - If not cached yet: passively captures first 512 KiB while streaming so
-      //   switching back (Prev) later is a 0ms RAM hit with zero extra traffic!
-      openUrl = await _proxy.register(
-        targetUrl: source.url,
-        headers: headers,
-      );
-      headers = const {};
     }
 
     await player.open(

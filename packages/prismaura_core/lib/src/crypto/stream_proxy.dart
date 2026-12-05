@@ -168,17 +168,31 @@ class LocalAudioStreamProxy {
 
         final resp = await tailFuture;
         final body = resp?.data;
-        if (body == null) return;
+        final status = resp?.statusCode ?? 0;
+        if (body == null || status < 200 || status >= 300) return;
+
+        // If upstream ignored Range and returned 200 OK from byte 0, skip
+        // the already-yielded `headLen` bytes instead of duplicating them!
+        var skipBytes = status == 200 ? headLen : 0;
         var cursor = headLen;
         await for (final chunk in body.stream) {
+          List<int> slice = chunk;
+          if (skipBytes > 0) {
+            if (slice.length <= skipBytes) {
+              skipBytes -= slice.length;
+              continue;
+            }
+            slice = slice.sublist(skipBytes);
+            skipBytes = 0;
+          }
           if (cipher == null) {
-            yield chunk;
+            yield slice;
           } else {
-            final buf = Uint8List.fromList(chunk);
+            final buf = Uint8List.fromList(slice);
             cipher.decrypt(cursor, buf);
             yield buf;
           }
-          cursor += chunk.length;
+          cursor += slice.length;
         }
       } finally {
         if (!tailCancel.isCancelled) {

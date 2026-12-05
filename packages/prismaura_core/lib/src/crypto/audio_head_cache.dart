@@ -49,6 +49,11 @@ class AudioHeadCache {
 
   bool contains(String url) => _entries.containsKey(url);
 
+  void remove(String url) {
+    final removed = _entries.remove(url);
+    if (removed != null) _totalBytes -= removed.bytes.length;
+  }
+
   void put(CachedAudioHead entry) {
     if (entry.bytes.isEmpty || entry.bytes.length > maxTotalBytes) return;
     final old = _entries.remove(entry.url);
@@ -100,16 +105,23 @@ class AudioHeadCache {
           totalLength = int.tryParse(contentRange.substring(slash + 1).trim());
         }
       }
-      totalLength ??= int.tryParse(resp.headers.value('content-length') ?? '');
+      if (totalLength == null && resp.statusCode == 200) {
+        totalLength = int.tryParse(resp.headers.value('content-length') ?? '');
+      }
 
       final builder = BytesBuilder(copy: false);
+      final serverHonoredRange = resp.statusCode == 206;
       try {
         await for (final chunk in body.stream) {
           final remaining = headBytesPerTrack - builder.length;
           if (remaining <= 0) break;
           if (chunk.length >= remaining) {
             builder.add(chunk.sublist(0, remaining));
-            cancelToken.cancel('head_complete');
+            // Only abort socket if server ignored Range (200 OK); on 206 let
+            // the 512 KiB response finish cleanly to avoid HttpException noise.
+            if (!serverHonoredRange) {
+              cancelToken.cancel('head_complete');
+            }
             break;
           } else {
             builder.add(chunk);
@@ -117,10 +129,16 @@ class AudioHeadCache {
         }
       } on DioException catch (e) {
         if (e.type != DioExceptionType.cancel) rethrow;
+      } catch (_) {
+        // Ignore socket close error after intentional head-cap abort.
+        if (builder.length < 4096) rethrow;
       }
 
       final bytes = builder.takeBytes();
-      if (bytes.isEmpty) return false;
+      if (bytes.length < 4096) return false;
+      // Guard against caching HTML/JSON error pages as audio bytes.
+      final b0 = bytes[0];
+      if (b0 == 0x3C /* '<' */ || b0 == 0x7B /* '{' */) return false;
 
       final ct = resp.headers.value('content-type') ?? 'application/octet-stream';
       put(CachedAudioHead(
