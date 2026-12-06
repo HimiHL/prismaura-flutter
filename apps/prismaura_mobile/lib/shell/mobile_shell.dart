@@ -751,6 +751,8 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
     final queue = ref.watch(playbackProvider.select((s) => s.queue));
     final current = ref.watch(playbackProvider.select((s) => s.currentIndex));
     final radar = ref.watch(playbackProvider.select((s) => s.isPersonalRadar));
+    final prefetched =
+        ref.watch(playbackProvider.select((s) => s.prefetchedTrackKeys));
 
     return ClipRRect(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
@@ -779,6 +781,32 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                       color: p.textPrimary,
                     ),
                   ),
+                  const Spacer(),
+                  if (queue.isNotEmpty && current >= 0)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _scrollToCurrent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(CupertinoIcons.location,
+                                size: 13.5, color: p.accent),
+                            const SizedBox(width: 4),
+                            Text(
+                              '定位当前',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: p.accent,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -797,6 +825,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                       itemBuilder: (context, i) {
                         final item = queue[i];
                         final active = i == current;
+                        final isWarm = !active && prefetched.contains(item.key);
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () => ref
@@ -850,6 +879,30 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                                     ],
                                   ),
                                 ),
+                                if (isWarm) ...[
+                                  const SizedBox(width: 6),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 5,
+                                        height: 5,
+                                        decoration: const BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: Color(0xFF22C55E),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '已预载',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                                 PrismIconButton(
                                   icon: CupertinoIcons.xmark,
                                   size: 14,

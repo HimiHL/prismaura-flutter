@@ -29,6 +29,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   int _typeIndex = 0;
   String? _activePluginId;
+  String _lastOrderSig = '';
   List<HotSearchItem> _hotItems = [];
   final Map<String, List<dynamic>> _results = {};
   final Map<String, int> _nextPages = {};
@@ -207,6 +208,28 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     final history = ref.watch(libraryProvider).searchHistory;
     final active = plugins.where((pl) => pl.id == _activePluginId).firstOrNull ??
         plugins.firstOrNull;
+    final activeSourceIndex = plugins.isEmpty
+        ? 0
+        : plugins
+            .indexWhere((pl) => pl.id == active?.id)
+            .clamp(0, plugins.length - 1);
+    final orderSig = plugins.map((e) => e.id).join(',');
+    final orderChanged = _lastOrderSig.isNotEmpty && _lastOrderSig != orderSig;
+    _lastOrderSig = orderSig;
+    if (orderChanged &&
+        _results.isNotEmpty &&
+        plugins.isNotEmpty &&
+        _sourcePageCtrl.hasClients &&
+        (_sourcePageCtrl.page?.round() ?? 0) != activeSourceIndex) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            _sourcePageCtrl.hasClients &&
+            (_sourcePageCtrl.page?.round() ?? 0) != activeSourceIndex &&
+            activeSourceIndex < plugins.length) {
+          _sourcePageCtrl.jumpToPage(activeSourceIndex);
+        }
+      });
+    }
     final bottom = PrismChrome.bottomOf(context);
 
     return Padding(

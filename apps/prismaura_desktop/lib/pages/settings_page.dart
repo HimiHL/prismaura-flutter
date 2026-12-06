@@ -559,124 +559,200 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       );
     }
 
-    return PrismSurface(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: ListView.separated(
-        itemCount: pluginsState.plugins.length,
-        separatorBuilder: (_, __) => Divider(color: p.border, indent: 16, endIndent: 16),
-        itemBuilder: (context, i) {
-          final plugin = pluginsState.plugins[i];
-          return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Row(
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: plugin.enabled
-                        ? const Color(0xFF22C55E)
-                        : p.textMuted.withValues(alpha: 0.4),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Row(
-                    children: [
-                      Text(
-                        plugin.platform,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: plugin.enabled ? p.textPrimary : p.textMuted,
-                        ),
-                      ),
-                      if (plugin.meta.isLxSource) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(5),
-                            color: p.chipActiveBg,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 10),
+          child: Text(
+            '拖拽左侧手柄调整顺序，首页发现、云端、搜索及音源回退将同步按此顺序生效',
+            style: TextStyle(fontSize: 12, color: p.textMuted),
+          ),
+        ),
+        Expanded(
+          child: PrismSurface(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: ReorderableListView.builder(
+              buildDefaultDragHandles: false,
+              itemCount: pluginsState.plugins.length,
+              onReorderItem: (oldIndex, newIndex) => ref
+                  .read(pluginsProvider.notifier)
+                  .reorderPlugins(oldIndex, newIndex),
+              proxyDecorator: (child, index, animation) => AnimatedBuilder(
+                animation: animation,
+                builder: (context, child) {
+                  final t = Curves.easeOutCubic.transform(animation.value);
+                  return Material(
+                    color: Colors.transparent,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: p.dialogBg,
+                        borderRadius: BorderRadius.circular(10),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black
+                                .withValues(alpha: (p.isDark ? 0.36 : 0.12) * t),
+                            blurRadius: 16 * t,
+                            offset: Offset(0, 6 * t),
                           ),
-                          child: Text(
-                            'LX',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: p.chipActiveFg,
+                        ],
+                      ),
+                      child: child,
+                    ),
+                  );
+                },
+                child: child,
+              ),
+              itemBuilder: (context, i) {
+                final plugin = pluginsState.plugins[i];
+                final isLast = i == pluginsState.plugins.length - 1;
+                return Column(
+                  key: ValueKey(plugin.id),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      child: Row(
+                        children: [
+                          ReorderableDragStartListener(
+                            index: i,
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.grab,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 4, vertical: 4),
+                                child: Icon(
+                                  Icons.drag_indicator_rounded,
+                                  size: 16,
+                                  color: p.textMuted.withValues(alpha: 0.65),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ],
-                      if (plugin.meta.version.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        Text('v${plugin.meta.version}',
-                            style: TextStyle(fontSize: 12, color: p.textMuted)),
-                      ],
-                      if (plugin.meta.author.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            plugin.meta.author,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                          const SizedBox(width: 6),
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: plugin.enabled
+                                  ? const Color(0xFF22C55E)
+                                  : p.textMuted.withValues(alpha: 0.4),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Text(
+                                  plugin.platform,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: plugin.enabled
+                                        ? p.textPrimary
+                                        : p.textMuted,
+                                  ),
+                                ),
+                                if (plugin.meta.isLxSource) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(5),
+                                      color: p.chipActiveBg,
+                                    ),
+                                    child: Text(
+                                      'LX',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: p.chipActiveFg,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                if (plugin.meta.version.isNotEmpty) ...[
+                                  const SizedBox(width: 8),
+                                  Text('v${plugin.meta.version}',
+                                      style: TextStyle(
+                                          fontSize: 12, color: p.textMuted)),
+                                ],
+                                if (plugin.meta.author.isNotEmpty) ...[
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      plugin.meta.author,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: 12, color: p.textMuted),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          Text(
+                            plugin.meta.isLxSource
+                                ? plugin.meta.safeLxSources
+                                    .map(friendlySourceLabel)
+                                    .join(' / ')
+                                : '${plugin.meta.capabilities.labels.length} 项能力',
                             style: TextStyle(fontSize: 12, color: p.textMuted),
                           ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                Text(
-                  plugin.meta.isLxSource
-                      ? plugin.meta.safeLxSources
-                          .map(friendlySourceLabel)
-                          .join(' / ')
-                      : '${plugin.meta.capabilities.labels.length} 项能力',
-                  style: TextStyle(fontSize: 12, color: p.textMuted),
-                ),
-                const SizedBox(width: 12),
-                if (plugin.meta.capabilities.loginQr)
-                  IconButton(
-                    tooltip: '扫码登录',
-                    icon: Icon(Icons.qr_code_scanner_rounded,
-                        size: 17, color: p.textSecondary),
-                    onPressed: () => showDialog<bool>(
-                      context: context,
-                      builder: (_) => QrLoginDialog(plugin: plugin),
+                          const SizedBox(width: 12),
+                          if (plugin.meta.capabilities.loginQr)
+                            IconButton(
+                              tooltip: '扫码登录',
+                              icon: Icon(Icons.qr_code_scanner_rounded,
+                                  size: 17, color: p.textSecondary),
+                              onPressed: () => showDialog<bool>(
+                                context: context,
+                                builder: (_) => QrLoginDialog(plugin: plugin),
+                              ),
+                            ),
+                          IconButton(
+                            tooltip: '详情与配置',
+                            icon: Icon(Icons.tune_rounded,
+                                size: 17, color: p.textSecondary),
+                            onPressed: () => _openPluginConfig(plugin),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: PrismSwitch(
+                              value: plugin.enabled,
+                              onChanged: (v) => ref
+                                  .read(pluginsProvider.notifier)
+                                  .setEnabled(plugin.id, v),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '移除插件',
+                            icon: Icon(Icons.delete_outline_rounded,
+                                size: 17, color: p.textMuted),
+                            onPressed: () => ref
+                                .read(pluginsProvider.notifier)
+                                .deletePlugin(plugin.id),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                IconButton(
-                  tooltip: '详情与配置',
-                  icon: Icon(Icons.tune_rounded,
-                      size: 17, color: p.textSecondary),
-                  onPressed: () => _openPluginConfig(plugin),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: PrismSwitch(
-                    value: plugin.enabled,
-                    onChanged: (v) => ref
-                        .read(pluginsProvider.notifier)
-                        .setEnabled(plugin.id, v),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '移除插件',
-                  icon: Icon(Icons.delete_outline_rounded,
-                      size: 17, color: p.textMuted),
-                  onPressed: () => ref
-                      .read(pluginsProvider.notifier)
-                      .deletePlugin(plugin.id),
-                ),
-              ],
+                    if (!isLast)
+                      Divider(
+                          color: p.border,
+                          height: 1,
+                          indent: 16,
+                          endIndent: 16),
+                  ],
+                );
+              },
             ),
-          );
-        },
-      ),
+          ),
+        ),
+      ],
     );
   }
 

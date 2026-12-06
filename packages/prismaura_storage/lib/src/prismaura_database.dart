@@ -162,6 +162,26 @@ class PrismauraStorage {
     _db.execute('DELETE FROM plugins WHERE id = ?', [pluginId]);
   }
 
+  /// Atomically persists the display/priority order (`0..n-1`) for installed plugins.
+  void updatePluginOrders(List<String> orderedIds) {
+    if (orderedIds.isEmpty) return;
+    _db.execute('BEGIN TRANSACTION');
+    try {
+      final stmt = _db.prepare('UPDATE plugins SET sort_order = ? WHERE id = ?');
+      try {
+        for (var i = 0; i < orderedIds.length; i++) {
+          stmt.execute([i, orderedIds[i]]);
+        }
+      } finally {
+        stmt.dispose();
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
   // --- Subscriptions ---
 
   List<PluginSubscription> loadSubscriptions() {

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
@@ -126,10 +127,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ],
     );
     if (ok != true || _subUrlCtrl.text.trim().isEmpty) return;
+    final rawUrl = _subUrlCtrl.text.trim();
     try {
+      if (rawUrl.toLowerCase().endsWith('.js')) {
+        final installed =
+            await ref.read(pluginsProvider.notifier).installFromUrl(rawUrl);
+        if (mounted) {
+          showPrismNotice(context, '已安装音源插件：${installed.platform}');
+        }
+        return;
+      }
       final result = await ref.read(pluginsProvider.notifier).addOrRefreshSubscription(
             _nameCtrl.text.trim().isEmpty ? '订阅' : _nameCtrl.text.trim(),
-            _subUrlCtrl.text.trim(),
+            rawUrl,
           );
       if (mounted) {
         showPrismNotice(context, '订阅完成：成功 ${result.succeeded}，失败 ${result.failed}');
@@ -716,73 +726,175 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
       );
     }
-    return ListView.separated(
-      padding: EdgeInsets.only(bottom: bottom + 28),
-      itemCount: pluginsState.plugins.length,
-      separatorBuilder: (_, __) => Container(height: 0.5, color: p.border),
-      itemBuilder: (context, i) {
-        final plugin = pluginsState.plugins[i];
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
+    return CustomScrollView(
+      slivers: [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 2, bottom: 8),
+            child: Text(
+              '拖动左侧手柄或长按调整顺序，首页、云端、搜索及音源回退将同步生效',
+              style: TextStyle(fontSize: 12, color: p.textMuted),
+            ),
+          ),
+        ),
+        SliverReorderableList(
+          itemCount: pluginsState.plugins.length,
+          onReorderStart: (_) => HapticFeedback.selectionClick(),
+          onReorderItem: (oldIndex, newIndex) {
+            HapticFeedback.selectionClick();
+            ref.read(pluginsProvider.notifier).reorderPlugins(oldIndex, newIndex);
+          },
+          proxyDecorator: (child, index, animation) => AnimatedBuilder(
+            animation: animation,
+            builder: (context, child) {
+              final t = Curves.easeOutCubic.transform(animation.value);
+              return Container(
                 decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: plugin.enabled ? const Color(0xFF22C55E) : p.textMuted,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(plugin.platform,
-                        style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            color: plugin.enabled ? p.textPrimary : p.textMuted)),
-                    Text(
-                      [
-                        if (plugin.meta.version.isNotEmpty) 'v${plugin.meta.version}',
-                        if (plugin.meta.author.isNotEmpty) plugin.meta.author,
-                      ].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: p.textMuted),
+                  color: p.dialogBg,
+                  borderRadius: BorderRadius.circular(12),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFF000000)
+                          .withValues(alpha: (p.isDark ? 0.36 : 0.14) * t),
+                      blurRadius: 16 * t,
+                      offset: Offset(0, 6 * t),
                     ),
                   ],
                 ),
-              ),
-              if (plugin.meta.capabilities.loginQr)
-                PrismIconButton(
-                  icon: CupertinoIcons.qrcode,
-                  size: 16,
-                  onPressed: () => showQrLogin(context, plugin),
-                ),
-              PrismIconButton(
-                icon: CupertinoIcons.slider_horizontal_3,
-                size: 16,
-                onPressed: () => _openPluginConfig(plugin),
-              ),
-              PrismSwitch(
-                value: plugin.enabled,
-                onChanged: (v) =>
-                    ref.read(pluginsProvider.notifier).setEnabled(plugin.id, v),
-              ),
-              PrismIconButton(
-                icon: CupertinoIcons.trash,
-                size: 16,
-                color: p.textMuted,
-                onPressed: () =>
-                    ref.read(pluginsProvider.notifier).deletePlugin(plugin.id),
-              ),
-            ],
+                child: child,
+              );
+            },
+            child: child,
           ),
-        );
-      },
+          itemBuilder: (context, i) {
+            final plugin = pluginsState.plugins[i];
+            final isLast = i == pluginsState.plugins.length - 1;
+            final subtitleParts = <String>[
+              if (plugin.meta.version.isNotEmpty) 'v${plugin.meta.version}',
+              if (plugin.meta.author.isNotEmpty) plugin.meta.author,
+              if (plugin.meta.isLxSource && plugin.meta.safeLxSources.isNotEmpty)
+                plugin.meta.safeLxSources.map(friendlySourceLabel).join('/'),
+            ];
+            return ReorderableDelayedDragStartListener(
+              key: ValueKey(plugin.id),
+              index: i,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: [
+                        ReorderableDragStartListener(
+                          index: i,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 10, top: 6, bottom: 6),
+                            child: Icon(
+                              CupertinoIcons.line_horizontal_3,
+                              size: 16,
+                              color: p.textMuted.withValues(alpha: 0.65),
+                            ),
+                          ),
+                        ),
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: plugin.enabled
+                                ? const Color(0xFF22C55E)
+                                : p.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      plugin.platform,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                        color: plugin.enabled
+                                            ? p.textPrimary
+                                            : p.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                  if (plugin.meta.isLxSource) ...[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(5),
+                                        color: p.chipActiveBg,
+                                      ),
+                                      child: Text(
+                                        'LX',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          color: p.chipActiveFg,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              if (subtitleParts.isNotEmpty)
+                                Text(
+                                  subtitleParts.join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 12, color: p.textMuted),
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (plugin.meta.capabilities.loginQr)
+                          PrismIconButton(
+                            icon: CupertinoIcons.qrcode,
+                            size: 16,
+                            onPressed: () => showQrLogin(context, plugin),
+                          ),
+                        PrismIconButton(
+                          icon: CupertinoIcons.slider_horizontal_3,
+                          size: 16,
+                          onPressed: () => _openPluginConfig(plugin),
+                        ),
+                        PrismSwitch(
+                          value: plugin.enabled,
+                          onChanged: (v) => ref
+                              .read(pluginsProvider.notifier)
+                              .setEnabled(plugin.id, v),
+                        ),
+                        PrismIconButton(
+                          icon: CupertinoIcons.trash,
+                          size: 16,
+                          color: p.textMuted,
+                          onPressed: () => ref
+                              .read(pluginsProvider.notifier)
+                              .deletePlugin(plugin.id),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (!isLast) Container(height: 0.5, color: p.border),
+                ],
+              ),
+            );
+          },
+        ),
+        SliverPadding(padding: EdgeInsets.only(bottom: bottom + 28)),
+      ],
     );
   }
 

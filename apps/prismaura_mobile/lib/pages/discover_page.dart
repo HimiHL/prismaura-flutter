@@ -32,6 +32,7 @@ class DiscoverPage extends ConsumerStatefulWidget {
 
 class _DiscoverPageState extends ConsumerState<DiscoverPage> {
   String? _selectedPluginId;
+  String _lastOrderSig = '';
   final Map<String, _DiscoverPluginCache> _cache = {};
   final PageController _pageCtrl = PageController();
   bool _loading = false;
@@ -376,6 +377,22 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
     if (_selectedPluginId != active.id && !_loading) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _loadForPlugin(active);
+      });
+    }
+    // Keep PageView aligned with the active plugin when plugin order changes in Settings.
+    final orderSig = candidates.map((e) => e.id).join(',');
+    final orderChanged = _lastOrderSig.isNotEmpty && _lastOrderSig != orderSig;
+    _lastOrderSig = orderSig;
+    if (orderChanged &&
+        _pageCtrl.hasClients &&
+        (_pageCtrl.page?.round() ?? 0) != sourceIndex) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            _pageCtrl.hasClients &&
+            (_pageCtrl.page?.round() ?? 0) != sourceIndex &&
+            sourceIndex < candidates.length) {
+          _pageCtrl.jumpToPage(sourceIndex);
+        }
       });
     }
 

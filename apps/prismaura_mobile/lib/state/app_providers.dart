@@ -186,6 +186,9 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
         );
       }
 
+      final nextOrder = state.plugins.isEmpty
+          ? 0
+          : state.plugins.map((p) => p.order).reduce(max) + 1;
       final plugin = InstalledPlugin(
         id: existing?.id ?? _newId('plg'),
         meta: meta,
@@ -196,7 +199,7 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
             : (existing?.installUrl ?? ''),
         subscriptionId: subscriptionId ?? existing?.subscriptionId,
         enabled: existing?.enabled ?? true,
-        order: existing?.order ?? state.plugins.length,
+        order: existing?.order ?? nextOrder,
         userVariables: existing?.userVariables ?? const {},
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
@@ -302,6 +305,22 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
     clearPluginCookies(pluginId);
     _storage.deletePlugin(pluginId);
     _reload();
+  }
+
+  /// Reorders installed plugins and persists `sort_order` atomically.
+  /// Expects `newIndex` already adjusted for removing `oldIndex` (as passed by `onReorderItem`).
+  void reorderPlugins(int oldIndex, int newIndex) {
+    final list = List<InstalledPlugin>.of(state.plugins);
+    if (oldIndex < 0 || oldIndex >= list.length) return;
+    final target = newIndex.clamp(0, list.length - 1);
+    if (oldIndex == target) return;
+    final moved = list.removeAt(oldIndex);
+    list.insert(target, moved);
+    final updated = [
+      for (var i = 0; i < list.length; i++) list[i].copyWith(order: i),
+    ];
+    state = state.copyWith(plugins: updated);
+    _storage.updatePluginOrders([for (final p in updated) p.id]);
   }
 
   Future<AccountInfo?> refreshAccountInfo(String pluginId) async {
@@ -467,6 +486,7 @@ class PlaybackState {
     this.lyricOffsetMs = 0,
     this.errorMessage,
     this.isPersonalRadar = false,
+    this.prefetchedTrackKeys = const {},
   });
 
   final List<MusicItem> queue;
@@ -484,6 +504,7 @@ class PlaybackState {
   final int lyricOffsetMs;
   final String? errorMessage;
   final bool isPersonalRadar;
+  final Set<String> prefetchedTrackKeys;
 
   MusicItem? get currentTrack =>
       currentIndex >= 0 && currentIndex < queue.length
@@ -507,6 +528,7 @@ class PlaybackState {
     String? errorMessage,
     bool clearError = false,
     bool? isPersonalRadar,
+    Set<String>? prefetchedTrackKeys,
   }) =>
       PlaybackState(
         queue: queue ?? this.queue,
@@ -524,6 +546,7 @@ class PlaybackState {
         lyricOffsetMs: lyricOffsetMs ?? this.lyricOffsetMs,
         errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
         isPersonalRadar: isPersonalRadar ?? this.isPersonalRadar,
+        prefetchedTrackKeys: prefetchedTrackKeys ?? this.prefetchedTrackKeys,
       );
 }
 
@@ -1282,12 +1305,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         final src = await future;
         _inflightPrefetch.remove(poolKey);
         if (src != null && src.url.isNotEmpty) {
-          _prefetchPool[poolKey] = (
-            source: src,
-            expiresAtMs: DateTime.now()
-                .add(const Duration(minutes: 3))
-                .millisecondsSinceEpoch,
-          );
+          _putPrefetchPool(poolKey, src);
           // Open paused directly inside libmpv at saved position so libmpv pre-buffers
           // 30s ahead and clicking Play is a 0ms instant resume with ZERO jitter/reload!
           if (token == _playToken && !_hasOpenedCurrentTrack) {
@@ -1352,6 +1370,23 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         _prefetchPool.remove(_prefetchPool.keys.first);
       }
     }
+    _syncPrefetchedKeys();
+  }
+
+  void _syncPrefetchedKeys() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final keys = <String>{};
+    for (final entry in _prefetchPool.entries) {
+      if (now < entry.value.expiresAtMs) {
+        final sep = entry.key.lastIndexOf('|');
+        if (sep > 0) keys.add(entry.key.substring(0, sep));
+      }
+    }
+    if (keys.length == state.prefetchedTrackKeys.length &&
+        keys.containsAll(state.prefetchedTrackKeys)) {
+      return;
+    }
+    state = state.copyWith(prefetchedTrackKeys: Set.unmodifiable(keys));
   }
 
   Future<void> _refreshImmediateNextIfStale(int token) async {

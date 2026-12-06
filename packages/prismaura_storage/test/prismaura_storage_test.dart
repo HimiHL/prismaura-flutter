@@ -48,4 +48,29 @@ void main() {
       storage.dispose();
     }
   });
+
+  test('PrismauraStorage updatePluginOrders persists custom sort order', () {
+    final storage = PrismauraStorage.openInMemory();
+    try {
+      for (var i = 0; i < 3; i++) {
+        storage.upsertPlugin(
+          InstalledPlugin(
+            id: 'p_$i',
+            meta: PluginMeta(platform: 'Source$i', version: '1.0.0'),
+            sourceCode: 'module.exports = { platform: "Source$i" };',
+            sourceHash: 'hash_$i',
+            order: i,
+          ),
+        );
+      }
+      expect(storage.loadPlugins().map((e) => e.id).toList(), ['p_0', 'p_1', 'p_2']);
+
+      storage.updatePluginOrders(['p_2', 'p_0', 'p_1']);
+      final reordered = storage.loadPlugins();
+      expect(reordered.map((e) => e.id).toList(), ['p_2', 'p_0', 'p_1']);
+      expect(reordered.map((e) => e.order).toList(), [0, 1, 2]);
+    } finally {
+      storage.dispose();
+    }
+  });
 }

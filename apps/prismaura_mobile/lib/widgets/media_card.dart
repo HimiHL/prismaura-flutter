@@ -109,7 +109,8 @@ class _PrismMediaCardState extends State<PrismMediaCard> {
           const SizedBox(height: 8),
           Text(
             widget.title,
-            maxLines: 2,
+            maxLines:
+                (widget.subtitle != null && widget.subtitle!.isNotEmpty) ? 1 : 2,
             overflow: TextOverflow.ellipsis,
             textAlign: widget.circular ? TextAlign.center : TextAlign.start,
             style: TextStyle(
