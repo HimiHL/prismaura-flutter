@@ -105,22 +105,16 @@ class DesktopTrayService with WindowListener {
         );
 
         trayIcon.setContextMenu(menu);
-        // macOS menu bar convention: left-click opens menu; Windows: right-click opens menu, left-click restores window.
-        trayIcon.setContextMenuTrigger(
-          Platform.isMacOS
-              ? ContextMenuTrigger.clicked
-              : ContextMenuTrigger.rightClicked,
-        );
+        // Left-click restores/shows the main window; right-click opens the tray menu.
+        trayIcon.setContextMenuTrigger(ContextMenuTrigger.rightClicked);
       }
 
-      if (!Platform.isMacOS) {
-        trayIcon.addListener((event) {
-          if (event is TrayIconClickedEvent ||
-              event is TrayIconDoubleClickedEvent) {
-            unawaited(showWindow());
-          }
-        });
-      }
+      trayIcon.addListener((event) {
+        if (event is TrayIconClickedEvent ||
+            event is TrayIconDoubleClickedEvent) {
+          unawaited(showWindow());
+        }
+      });
 
       trayIcon.setVisible(true);
     } catch (e) {
@@ -181,10 +175,7 @@ class DesktopTrayService with WindowListener {
     if (minimized) {
       await windowManager.restore();
     }
-    final visible = await windowManager.isVisible();
-    if (!visible) {
-      await windowManager.show();
-    }
+    await windowManager.show();
     await windowManager.focus();
   }
 
