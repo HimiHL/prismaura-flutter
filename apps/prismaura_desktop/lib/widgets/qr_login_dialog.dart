@@ -23,6 +23,8 @@ class QrLoginDialog extends ConsumerStatefulWidget {
 class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
   String _selectedMethod = '';
   ScanSession? _session;
+  Uint8List? _cachedQrImageBytes;
+  String? _cachedQrImageBase64;
   String _statusText = '正在获取登录二维码…';
   bool _loading = true;
   bool _disposed = false;
@@ -57,6 +59,7 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
         method: _selectedMethod,
       );
       if (_disposed || gen != _loopGeneration) return;
+      _syncCachedQrBytes(session.qrImageBase64);
       setState(() {
         _session = session;
         _loading = false;
@@ -80,7 +83,7 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
         : null;
 
     while (!_disposed && gen == _loopGeneration) {
-      await Future<void>.delayed(const Duration(seconds: 2));
+      await Future<void>.delayed(const Duration(seconds: 3));
       if (_disposed || gen != _loopGeneration) return;
       if (deadline != null && DateTime.now().isAfter(deadline)) {
         setState(() => _statusText = '二维码已过期，请点击刷新重试');
@@ -113,21 +116,33 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
           return;
         }
 
-        // Hot-swap QR or session if plugin refreshed it while pending.
-        if (status.session != null ||
-            status.qrText != null ||
-            status.qrImageBase64 != null) {
-          current = ScanSession(
-            session: status.session ?? current.session,
-            qrText: status.qrText ?? current.qrText,
-            qrImageBase64: status.qrImageBase64 ?? current.qrImageBase64,
-            expiresInSec: status.expiresInSec ?? current.expiresInSec,
-            hint: current.hint,
-          );
-          setState(() => _session = current);
-        }
-        if (status.message != null && status.message!.trim().isNotEmpty) {
-          setState(() => _statusText = status.message!);
+        // Hot-swap QR or session only when values actually changed (avoids UI flicker).
+        final nextSessionId = status.session ?? current.session;
+        final nextQrText = status.qrText ?? current.qrText;
+        final nextQrImage = status.qrImageBase64 ?? current.qrImageBase64;
+        final sessionChanged = nextSessionId != current.session ||
+            nextQrText != current.qrText ||
+            nextQrImage != current.qrImageBase64;
+        final nextMsg =
+            (status.message != null && status.message!.trim().isNotEmpty)
+                ? status.message!.trim()
+                : null;
+        final messageChanged = nextMsg != null && nextMsg != _statusText;
+        if (sessionChanged || messageChanged) {
+          if (sessionChanged) {
+            current = ScanSession(
+              session: nextSessionId,
+              qrText: nextQrText,
+              qrImageBase64: nextQrImage,
+              expiresInSec: status.expiresInSec ?? current.expiresInSec,
+              hint: current.hint,
+            );
+            _syncCachedQrBytes(current.qrImageBase64);
+          }
+          setState(() {
+            if (sessionChanged) _session = current;
+            if (messageChanged) _statusText = nextMsg;
+          });
         }
       } catch (e) {
         if (_disposed || gen != _loopGeneration) return;
@@ -199,17 +214,40 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
     );
   }
 
+  void _syncCachedQrBytes(String? rawBase64) {
+    if (rawBase64 == _cachedQrImageBase64) return;
+    _cachedQrImageBase64 = rawBase64;
+    if (rawBase64 == null || rawBase64.trim().isEmpty) {
+      _cachedQrImageBytes = null;
+      return;
+    }
+    var clean = rawBase64.trim();
+    final comma = clean.indexOf(',');
+    if (clean.startsWith('data:') && comma > 0) {
+      clean = clean.substring(comma + 1);
+    }
+    try {
+      _cachedQrImageBytes = Uint8List.fromList(base64Decode(clean));
+    } catch (_) {
+      _cachedQrImageBytes = null;
+    }
+  }
+
   Widget _buildQrWidget() {
     final s = _session;
     if (s == null) return const Icon(Icons.qr_code_2_rounded, size: 72, color: Colors.grey);
     if (s.qrText != null && s.qrText!.isNotEmpty) {
       return QrImageView(data: s.qrText!, size: 200);
     }
-    if (s.qrImageBase64 != null && s.qrImageBase64!.isNotEmpty) {
-      try {
-        final bytes = Uint8List.fromList(base64Decode(s.qrImageBase64!));
-        return Image.memory(bytes, width: 200, height: 200, fit: BoxFit.contain);
-      } catch (_) {}
+    final bytes = _cachedQrImageBytes;
+    if (bytes != null) {
+      return Image.memory(
+        bytes,
+        width: 200,
+        height: 200,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+      );
     }
     return const Text('无可用二维码数据', style: TextStyle(color: Colors.black54));
   }

@@ -567,6 +567,176 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
+  static const _cacheLimits = [
+    (0, '关闭', '不写入本地歌曲缓存'),
+    (512, '512 MB', '约可缓存 15–50 首'),
+    (1024, '1 GB', '推荐 · 平衡空间与命中率'),
+    (2048, '2 GB', '适合无损 FLAC 收藏党'),
+    (5120, '5 GB', '大容量离线回听缓存'),
+  ];
+
+  void _pickAudioCacheLimit(SettingsState settings) {
+    final diskCache = ref.read(audioDiskCacheProvider);
+    final usedMb = (diskCache.totalBytes / (1024 * 1024)).toStringAsFixed(1);
+    showCupertinoModalPopup<void>(
+      context: context,
+      builder: (ctx) {
+        final p = PrismPalette.of(ctx);
+        return Container(
+          decoration: BoxDecoration(
+            color: p.dialogBg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border(top: BorderSide(color: p.border, width: 0.5)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 14),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: p.textMuted.withValues(alpha: 0.35),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '歌曲本地缓存',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '当前已占用 $usedMb MB（${diskCache.entryCount} 首），超限自动 LRU 淘汰',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w400,
+                                color: p.textMuted,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PrismButton(
+                        label: '清空缓存',
+                        compact: true,
+                        onPressed: () async {
+                          await diskCache.clear();
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (mounted) {
+                            setState(() {});
+                            showPrismNotice(context, '歌曲本地缓存已清空');
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < _cacheLimits.length; i++) ...[
+                          if (i > 0)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 16),
+                              child: Container(height: 0.5, color: p.border),
+                            ),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () async {
+                              await ref
+                                  .read(settingsProvider.notifier)
+                                  .setAudioCacheMaxMb(_cacheLimits[i].$1);
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (mounted) setState(() {});
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          _cacheLimits[i].$2,
+                                          style: TextStyle(
+                                            fontSize: 14.5,
+                                            fontWeight:
+                                                settings.audioCacheMaxMb ==
+                                                        _cacheLimits[i].$1
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w500,
+                                            color: settings.audioCacheMaxMb ==
+                                                    _cacheLimits[i].$1
+                                                ? p.accent
+                                                : p.textPrimary,
+                                            decoration: TextDecoration.none,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 1),
+                                        Text(
+                                          _cacheLimits[i].$3,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w400,
+                                            color: p.textMuted,
+                                            decoration: TextDecoration.none,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (settings.audioCacheMaxMb ==
+                                      _cacheLimits[i].$1)
+                                    Icon(
+                                      CupertinoIcons.check_mark,
+                                      size: 16,
+                                      color: p.accent,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   static const _mobileThemes = [
     AuroraThemeId.daybreak,
     AuroraThemeId.dark,
@@ -610,6 +780,32 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               trailingText: currentQuality.$2,
               subtitle: currentQuality.$3,
               onTap: () => _pickQuality(settings),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 58),
+              child: Container(height: 0.5, color: p.border),
+            ),
+            Builder(
+              builder: (context) {
+                final diskCache = ref.read(audioDiskCacheProvider);
+                final usedMb =
+                    (diskCache.totalBytes / (1024 * 1024)).toStringAsFixed(1);
+                final limitLabel = _cacheLimits
+                    .firstWhere(
+                      (c) => c.$1 == settings.audioCacheMaxMb,
+                      orElse: () => _cacheLimits[2],
+                    )
+                    .$2;
+                return _SettingsActionRow(
+                  icon: CupertinoIcons.tray_arrow_down,
+                  label: '歌曲本地缓存',
+                  trailingText: settings.audioCacheMaxMb == 0
+                      ? '已关闭'
+                      : '$usedMb MB / $limitLabel',
+                  subtitle: '稳定播放 5 秒后落盘，单曲循环与重听 0 流量秒播',
+                  onTap: () => _pickAudioCacheLimit(settings),
+                );
+              },
             ),
             Padding(
               padding: const EdgeInsets.only(left: 58),

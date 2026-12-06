@@ -478,6 +478,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         .indexWhere((e) => e.$1 == settings.preferredQuality)
         .clamp(0, qualityOptions.length - 1);
 
+    const cacheOptions = [
+      (0, '关闭'),
+      (512, '512 MB'),
+      (1024, '1 GB'),
+      (2048, '2 GB'),
+      (5120, '5 GB'),
+    ];
+    final cacheIdx = cacheOptions
+        .indexWhere((e) => e.$1 == settings.audioCacheMaxMb)
+        .clamp(0, cacheOptions.length - 1);
+    final diskCache = ref.read(audioDiskCacheProvider);
+    final usedMb = (diskCache.totalBytes / (1024 * 1024)).toStringAsFixed(1);
+
     return ListView(
       padding: const EdgeInsets.only(top: 6, bottom: 32, right: 8),
       children: [
@@ -502,6 +515,41 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             onChanged: (i) => ref
                 .read(settingsProvider.notifier)
                 .setPreferredQuality(qualityOptions[i].$1),
+          ),
+        ),
+        Divider(color: p.border, height: 1),
+        _SettingsSection(
+          title: '歌曲本地缓存',
+          subtitle:
+              '已占用 $usedMb MB（${diskCache.entryCount} 首）· 稳定播放 5 秒后低 IO 顺序落盘，单曲循环与重听 0 流量秒播',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              PrismPillTabs(
+                tabs: [for (final c in cacheOptions) c.$2],
+                selectedIndex: cacheIdx,
+                onChanged: (i) async {
+                  await ref
+                      .read(settingsProvider.notifier)
+                      .setAudioCacheMaxMb(cacheOptions[i].$1);
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(width: 8),
+              PrismButton(
+                icon: Icons.cleaning_services_outlined,
+                label: '清空',
+                compact: true,
+                onPressed: () async {
+                  await ref.read(audioDiskCacheProvider).clear();
+                  if (!mounted) return;
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('歌曲本地缓存已清空')),
+                  );
+                },
+              ),
+            ],
           ),
         ),
         Divider(color: p.border, height: 1),

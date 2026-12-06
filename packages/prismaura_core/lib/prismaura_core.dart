@@ -7,6 +7,7 @@ export 'src/lyrics/lyric_parser.dart';
 export 'src/models/entities.dart';
 export 'src/models/library_models.dart';
 export 'src/models/plugin_meta.dart';
+export 'src/playback/audio_disk_cache.dart';
 export 'src/playback/queue_controller.dart';
 export 'src/plugin/js_engine.dart';
 export 'src/plugin/media_source_cache.dart';

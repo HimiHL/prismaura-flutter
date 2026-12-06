@@ -1,41 +1,40 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:gal/gal.dart';
-import 'package:image/image.dart' as img;
 import 'package:prismaura_core/prismaura_core.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:zxing2/qrcode.dart';
 
 enum QrLoginActionKind {
-  /// Directly opens the target App's confirm-login page via URL Scheme / Universal Link.
-  directLaunch,
-
-  /// Saves a clean high-res QR PNG to Photos, then opens the target App's scanner (e.g. WeChat).
+  /// Saves the styled QR card to Photos and opens the target App's scanner directly.
   saveAndOpenScanner,
 
-  /// Saves the QR PNG to Photos when no direct URL/scanner scheme is available.
+  /// Saves the styled QR card to Photos and switches directly to the target App.
+  saveAndOpenApp,
+
+  /// Saves the styled QR card to Photos when no known App Scheme matches.
   saveOnly,
 }
 
 class QrLoginAction {
   const QrLoginAction({
     required this.kind,
+    required this.targetAppName,
     required this.buttonLabel,
     required this.hint,
+    required this.cardFooterHint,
     this.launchUris = const [],
-    this.scannerUri,
-    this.rawPayload,
   });
 
   final QrLoginActionKind kind;
+  final String targetAppName;
   final String buttonLabel;
   final String hint;
+  final String cardFooterHint;
   final List<Uri> launchUris;
-  final Uri? scannerUri;
-  final String? rawPayload;
 }
 
 class QrActionResult {
@@ -50,36 +49,6 @@ class QrActionResult {
   final String message;
   final bool launchedApp;
   final bool savedToGallery;
-}
-
-/// Pure top-level QR decoder suitable for [compute] on a background isolate.
-String? decodeQrFromImageBytes(Uint8List bytes) {
-  try {
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) return null;
-    final w = decoded.width;
-    final h = decoded.height;
-    final pixels = Int32List(w * h);
-    var offset = 0;
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        final px = decoded.getPixel(x, y);
-        final a = px.a.toInt();
-        // Composite transparent pixels onto white so QR modules remain crisp.
-        final r = a < 255 ? ((px.r.toInt() * a + 255 * (255 - a)) ~/ 255) : px.r.toInt();
-        final g = a < 255 ? ((px.g.toInt() * a + 255 * (255 - a)) ~/ 255) : px.g.toInt();
-        final b = a < 255 ? ((px.b.toInt() * a + 255 * (255 - a)) ~/ 255) : px.b.toInt();
-        pixels[offset++] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-      }
-    }
-    final source = RGBLuminanceSource(w, h, pixels);
-    final bitmap = BinaryBitmap(HybridBinarizer(source));
-    final result = QRCodeReader().decode(bitmap);
-    final text = result.text.trim();
-    return text.isEmpty ? null : text;
-  } catch (_) {
-    return null;
-  }
 }
 
 /// Strips optional `data:image/...;base64,` prefix and decodes base64 image bytes.
@@ -97,229 +66,458 @@ Uint8List? decodeBase64Image(String? raw) {
   }
 }
 
-/// Extracts the raw QR text/URL from [session], decoding [session.qrImageBase64]
-/// off the UI thread when the plugin only provides a PNG image (e.g. QQ ptqrshow).
-Future<String?> extractQrPayload(ScanSession session) async {
-  final text = session.qrText?.trim();
-  if (text != null && text.isNotEmpty) return text;
-  final bytes = decodeBase64Image(session.qrImageBase64);
-  if (bytes == null || bytes.isEmpty) return null;
-  return compute(decodeQrFromImageBytes, bytes);
-}
-
-/// Resolves the best zero-screenshot / low-friction login action for mobile.
+/// Resolves the best one-tap "save styled QR card + open scanner/app" action
+/// using [method], [platform], and optional [qrText] (works even when the plugin
+/// only returns `qrImageBase64`).
 QrLoginAction resolveQrLoginAction({
   required String platform,
   required String method,
-  required String? qrPayload,
+  String? methodName,
+  String? qrText,
 }) {
-  final payload = qrPayload?.trim() ?? '';
-  final lowerPayload = payload.toLowerCase();
   final lowerPlatform = platform.trim().toLowerCase();
   final lowerMethod = method.trim().toLowerCase();
-  final isHttp = lowerPayload.startsWith('http://') || lowerPayload.startsWith('https://');
+  final lowerMethodName = (methodName ?? '').trim().toLowerCase();
+  final lowerQr = (qrText ?? '').trim().toLowerCase();
 
-  final isWeChat = lowerPayload.contains('weixin.qq.com') ||
-      lowerPayload.contains('wechat.com') ||
-      lowerMethod == 'wx' ||
+  final isWeChat = lowerMethod == 'wx' ||
       lowerMethod == 'wechat' ||
-      lowerMethod.contains('微信');
+      lowerMethod.contains('weixin') ||
+      lowerMethod.contains('微信') ||
+      lowerMethodName.contains('微信') ||
+      lowerQr.contains('weixin.qq.com') ||
+      lowerQr.contains('wechat.com');
   if (isWeChat) {
     return QrLoginAction(
       kind: QrLoginActionKind.saveAndOpenScanner,
-      buttonLabel: '保存二维码并打开微信扫一扫',
-      hint: '微信限制外部直达确认页，点下方按钮保存原图并直接打开扫一扫，选相册第一张即可',
-      scannerUri: Uri.parse('weixin://scanqrcode'),
-      rawPayload: payload.isEmpty ? null : payload,
-    );
-  }
-
-  if (isHttp && lowerPayload.contains('music.163.com')) {
-    final encoded = Uri.encodeComponent(payload);
-    return QrLoginAction(
-      kind: QrLoginActionKind.directLaunch,
-      buttonLabel: '打开网易云音乐确认登录',
-      hint: '点击直接拉起网易云音乐确认登录，无需截图；确认后切回本应用即可',
+      targetAppName: '微信',
+      buttonLabel: '保存并打开微信扫一扫',
+      hint: '点击保存二维码卡片并直达微信扫一扫，选相册第 1 张确认后切回即可',
+      cardFooterHint: '打开微信扫一扫 · 从相册选取此卡片登录',
       launchUris: [
-        Uri.parse('orpheus://openurl?url=$encoded'),
-        Uri.parse(payload),
+        Uri.parse('weixin://scanqrcode'),
+        Uri.parse('weixin://dl/scan'),
+        Uri.parse('weixin://'),
       ],
-      rawPayload: payload,
     );
   }
 
-  if (isHttp && lowerPayload.contains('bilibili.com')) {
-    final encoded = Uri.encodeComponent(payload);
+  final isQq = lowerMethod == 'qq' ||
+      lowerMethod.contains('qq') ||
+      lowerMethodName.contains('qq') ||
+      lowerQr.contains('ptlogin2.qq.com') ||
+      lowerQr.contains('graph.qq.com');
+  if (isQq) {
     return QrLoginAction(
-      kind: QrLoginActionKind.directLaunch,
-      buttonLabel: '打开哔哩哔哩确认登录',
-      hint: '点击直接拉起 B站 确认登录，无需截图；确认后切回本应用即可',
+      kind: QrLoginActionKind.saveAndOpenScanner,
+      targetAppName: 'QQ',
+      buttonLabel: '保存并打开 QQ 扫一扫',
+      hint: '点击保存二维码卡片并直达 QQ 扫一扫，选相册第 1 张确认后切回即可',
+      cardFooterHint: '打开 QQ 扫一扫 · 从相册选取此卡片登录',
       launchUris: [
-        Uri.parse('bilibili://browser?url=$encoded'),
-        Uri.parse(payload),
+        Uri.parse('mqqapi://qrcode/scan_qrcode?version=1&src_type=app'),
+        Uri.parse('mqqapi://'),
+        Uri.parse('mqq://'),
       ],
-      rawPayload: payload,
     );
   }
 
-  final isQq = lowerPayload.contains('ptlogin2.qq.com') ||
-      lowerPayload.contains('graph.qq.com') ||
-      (isHttp && (lowerMethod == 'qq' || lowerPlatform.contains('qq')));
-  if (isQq && isHttp) {
-    final b64 = base64Encode(utf8.encode(payload));
+  final isBilibili = lowerPlatform.contains('bili') ||
+      lowerPlatform.contains('b站') ||
+      lowerPlatform.contains('哔哩') ||
+      lowerQr.contains('bilibili.com');
+  if (isBilibili) {
     return QrLoginAction(
-      kind: QrLoginActionKind.directLaunch,
-      buttonLabel: '打开 QQ 确认登录',
-      hint: '点击直接拉起手机 QQ 确认登录，确认后切回本应用即可',
+      kind: QrLoginActionKind.saveAndOpenScanner,
+      targetAppName: '哔哩哔哩',
+      buttonLabel: '保存并打开 B站扫一扫',
+      hint: '点击保存二维码卡片并直达 B站扫一扫，选相册第 1 张确认后切回即可',
+      cardFooterHint: '打开哔哩哔哩扫一扫 · 从相册选取此卡片登录',
       launchUris: [
-        Uri.parse('mqqapi://forward/url?version=1&src_type=web&url_prefix=$b64'),
-        Uri.parse(payload),
+        Uri.parse('bilibili://qrcode'),
+        Uri.parse('bilibili://'),
       ],
-      scannerUri: Uri.parse('mqqapi://'),
-      rawPayload: payload,
     );
   }
 
-  if (isHttp) {
+  final isNetEase = lowerPlatform == 'wy' ||
+      lowerPlatform.contains('netease') ||
+      lowerPlatform.contains('163') ||
+      lowerPlatform.contains('网易') ||
+      lowerQr.contains('music.163.com');
+  if (isNetEase) {
     return QrLoginAction(
-      kind: QrLoginActionKind.directLaunch,
-      buttonLabel: '打开对应 App 确认登录',
-      hint: '点击尝试直接拉起对应 App 确认登录，确认后切回本应用即可',
-      launchUris: [Uri.parse(payload)],
-      rawPayload: payload,
+      kind: QrLoginActionKind.saveAndOpenApp,
+      targetAppName: '网易云音乐',
+      buttonLabel: '保存并打开网易云音乐',
+      hint: '点击保存二维码卡片并切到网易云，点右上/左上角扫一扫选相册第 1 张即可',
+      cardFooterHint: '打开网易云音乐扫一扫 · 从相册选取此卡片登录',
+      launchUris: [
+        Uri.parse('orpheus://'),
+        Uri.parse('orpheuswidget://'),
+      ],
+    );
+  }
+
+  final isKugou = lowerPlatform == 'kg' ||
+      lowerPlatform.contains('kugou') ||
+      lowerPlatform.contains('酷狗');
+  if (isKugou) {
+    return QrLoginAction(
+      kind: QrLoginActionKind.saveAndOpenApp,
+      targetAppName: '酷狗音乐',
+      buttonLabel: '保存并打开酷狗音乐',
+      hint: '点击保存二维码卡片并切到酷狗音乐，使用扫一扫选相册第 1 张即可',
+      cardFooterHint: '打开酷狗音乐扫一扫 · 从相册选取此卡片登录',
+      launchUris: [
+        Uri.parse('kugouURL://'),
+        Uri.parse('kugou://'),
+      ],
+    );
+  }
+
+  final isKuwo = lowerPlatform == 'kw' ||
+      lowerPlatform.contains('kuwo') ||
+      lowerPlatform.contains('酷我');
+  if (isKuwo) {
+    return QrLoginAction(
+      kind: QrLoginActionKind.saveAndOpenApp,
+      targetAppName: '酷我音乐',
+      buttonLabel: '保存并打开酷我音乐',
+      hint: '点击保存二维码卡片并切到酷我音乐，使用扫一扫选相册第 1 张即可',
+      cardFooterHint: '打开酷我音乐扫一扫 · 从相册选取此卡片登录',
+      launchUris: [
+        Uri.parse('com.kuwo.kwmusic.kwmusicForKwsing://'),
+        Uri.parse('kuwo://'),
+      ],
+    );
+  }
+
+  final isQishui = lowerPlatform.contains('qishui') ||
+      lowerPlatform.contains('汽水') ||
+      lowerPlatform.contains('luna');
+  if (isQishui) {
+    return QrLoginAction(
+      kind: QrLoginActionKind.saveAndOpenApp,
+      targetAppName: '汽水音乐',
+      buttonLabel: '保存并打开汽水音乐',
+      hint: '点击保存二维码卡片并切到汽水音乐，使用扫一扫选相册第 1 张即可',
+      cardFooterHint: '打开汽水音乐扫一扫 · 从相册选取此卡片登录',
+      launchUris: [Uri.parse('qswyy://')],
+    );
+  }
+
+  final isQqMusic = lowerPlatform == 'qq' ||
+      lowerPlatform == 'tx' ||
+      lowerPlatform.contains('qq');
+  if (isQqMusic) {
+    return QrLoginAction(
+      kind: QrLoginActionKind.saveAndOpenApp,
+      targetAppName: 'QQ音乐',
+      buttonLabel: '保存并打开 QQ 音乐',
+      hint: '点击保存二维码卡片并切到 QQ 音乐，使用扫一扫选相册第 1 张即可',
+      cardFooterHint: '打开 QQ 音乐扫一扫 · 从相册选取此卡片登录',
+      launchUris: [Uri.parse('qqmusic://')],
     );
   }
 
   return QrLoginAction(
     kind: QrLoginActionKind.saveOnly,
-    buttonLabel: '保存二维码到相册',
-    hint: '点击保存高清二维码到相册，或在另一台设备上扫描登录',
-    rawPayload: payload.isEmpty ? null : payload,
+    targetAppName: platform,
+    buttonLabel: '保存二维码卡片到相册',
+    hint: '点击保存二维码卡片到相册，再在对应 App 中扫码识别登录',
+    cardFooterHint: '打开 $platform 扫一扫 · 从相册选取此卡片登录',
   );
 }
 
-/// Renders a crisp 600x600 white-padded PNG for [session] so gallery recognition
-/// works reliably even in dark mode.
-Future<Uint8List?> renderQrPngBytes(ScanSession session) async {
-  final text = session.qrText?.trim();
-  if (text != null && text.isNotEmpty) {
-    const size = 600.0;
-    const pad = 48.0;
-    final recorder = ui.PictureRecorder();
-    final canvas = ui.Canvas(recorder, const ui.Rect.fromLTWH(0, 0, size, size));
-    canvas.drawRect(
-      const ui.Rect.fromLTWH(0, 0, size, size),
-      ui.Paint()..color = const ui.Color(0xFFFFFFFF),
-    );
-    canvas.save();
-    canvas.translate(pad, pad);
-    final painter = QrPainter(
-      data: text,
-      version: QrVersions.auto,
-      gapless: true,
-      eyeStyle: const QrEyeStyle(
-        eyeShape: QrEyeShape.square,
-        color: ui.Color(0xFF000000),
-      ),
-      dataModuleStyle: const QrDataModuleStyle(
-        dataModuleShape: QrDataModuleShape.square,
-        color: ui.Color(0xFF000000),
-      ),
-    );
-    painter.paint(canvas, const ui.Size(size - pad * 2, size - pad * 2));
-    canvas.restore();
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(size.toInt(), size.toInt());
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    return byteData?.buffer.asUint8List();
+/// Renders a polished, Apple/PrismAura-style 720x920 login QR card PNG so the
+/// image saved to Photos looks clean and scans instantaneously in any App.
+Future<Uint8List?> renderQrCardPngBytes({
+  required ScanSession session,
+  required String platform,
+  required String footerHint,
+  String? methodLabel,
+}) async {
+  final qrText = session.qrText?.trim();
+  final hasText = qrText != null && qrText.isNotEmpty;
+  ui.Image? decodedQrImage;
+  if (!hasText) {
+    final rawBytes = decodeBase64Image(session.qrImageBase64);
+    if (rawBytes == null || rawBytes.isEmpty) return null;
+    final codec = await ui.instantiateImageCodec(rawBytes);
+    final frame = await codec.getNextFrame();
+    decodedQrImage = frame.image;
+    codec.dispose();
   }
-  return decodeBase64Image(session.qrImageBase64);
+
+  const double width = 720;
+  const double height = 920;
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, width, height));
+
+  try {
+    // 1. Soft warm light backdrop
+    canvas.drawRect(
+      const Rect.fromLTWH(0, 0, width, height),
+      Paint()
+        ..shader = ui.Gradient.linear(
+          const Offset(0, 0),
+          const Offset(width, height),
+          const [Color(0xFFF6F5F2), Color(0xFFEFEEF2)],
+        ),
+    );
+    // Subtle champagne-gold ambient glow at top
+    canvas.drawCircle(
+      const Offset(width * 0.5, 90),
+      320,
+      Paint()
+        ..shader = ui.Gradient.radial(
+          const Offset(width * 0.5, 90),
+          320,
+          const [Color(0x24C69749), Color(0x00C69749)],
+        ),
+    );
+
+    // 2. Elevated white rounded card
+    const cardRect = Rect.fromLTWH(56, 68, width - 112, height - 168);
+    final cardRRect = RRect.fromRectAndRadius(cardRect, const Radius.circular(36));
+    canvas.drawRRect(
+      cardRRect.shift(const Offset(0, 14)),
+      Paint()
+        ..color = const Color(0x14000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 24),
+    );
+    canvas.drawRRect(cardRRect, Paint()..color = const Color(0xFFFFFFFF));
+    canvas.drawRRect(
+      cardRRect,
+      Paint()
+        ..color = const Color(0x12000000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5,
+    );
+
+    // 3. Top brand pill ("PRISMAURA")
+    const pillRect = Rect.fromLTWH((width - 156) / 2, 110, 156, 36);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(pillRect, const Radius.circular(18)),
+      Paint()..color = const Color(0x1AC69749),
+    );
+    _paintCenteredText(
+      canvas,
+      text: 'PRISMAURA',
+      y: 118,
+      maxWidth: width,
+      style: const TextStyle(
+        color: Color(0xFF8C6220),
+        fontSize: 15,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 2.2,
+      ),
+    );
+
+    // 4. Platform & method title
+    final title = (methodLabel != null && methodLabel.trim().isNotEmpty)
+        ? '$platform · $methodLabel'
+        : '$platform 扫码登录';
+    _paintCenteredText(
+      canvas,
+      text: title,
+      y: 164,
+      maxWidth: cardRect.width - 64,
+      style: const TextStyle(
+        color: Color(0xFF1D1D1F),
+        fontSize: 30,
+        fontWeight: FontWeight.w700,
+      ),
+    );
+
+    // 5. Crisp QR container with generous white quiet zone for instant scanning
+    const double qrFrameSize = 468;
+    const double qrFrameLeft = (width - qrFrameSize) / 2;
+    const double qrFrameTop = 232;
+    const qrFrameRect =
+        Rect.fromLTWH(qrFrameLeft, qrFrameTop, qrFrameSize, qrFrameSize);
+    final qrFrameRRect =
+        RRect.fromRectAndRadius(qrFrameRect, const Radius.circular(24));
+    canvas.drawRRect(qrFrameRRect, Paint()..color = const Color(0xFFFFFFFF));
+    canvas.drawRRect(
+      qrFrameRRect,
+      Paint()
+        ..color = const Color(0x16000000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5,
+    );
+
+    const double quietZone = 34;
+    const double qrDrawSize = qrFrameSize - quietZone * 2;
+    const qrDrawRect = Rect.fromLTWH(
+      qrFrameLeft + quietZone,
+      qrFrameTop + quietZone,
+      qrDrawSize,
+      qrDrawSize,
+    );
+
+    if (hasText) {
+      canvas.save();
+      canvas.translate(qrDrawRect.left, qrDrawRect.top);
+      final painter = QrPainter(
+        data: qrText,
+        version: QrVersions.auto,
+        gapless: true,
+        eyeStyle: const QrEyeStyle(
+          eyeShape: QrEyeShape.square,
+          color: Color(0xFF111111),
+        ),
+        dataModuleStyle: const QrDataModuleStyle(
+          dataModuleShape: QrDataModuleShape.square,
+          color: Color(0xFF111111),
+        ),
+      );
+      painter.paint(canvas, const Size(qrDrawSize, qrDrawSize));
+      canvas.restore();
+    } else if (decodedQrImage != null) {
+      final src = Rect.fromLTWH(
+        0,
+        0,
+        decodedQrImage.width.toDouble(),
+        decodedQrImage.height.toDouble(),
+      );
+      canvas.drawImageRect(
+        decodedQrImage,
+        src,
+        qrDrawRect,
+        Paint()..filterQuality = FilterQuality.none,
+      );
+    }
+
+    // 6. Guidance caption inside card
+    _paintCenteredText(
+      canvas,
+      text: footerHint,
+      y: 734,
+      maxWidth: cardRect.width - 72,
+      style: const TextStyle(
+        color: Color(0xFF55555A),
+        fontSize: 20,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+
+    // 7. Subtle footer outside card
+    _paintCenteredText(
+      canvas,
+      text: 'PrismAura · Pure Lossless Music',
+      y: 850,
+      maxWidth: width - 80,
+      style: const TextStyle(
+        color: Color(0xFF8E8E93),
+        fontSize: 16,
+        fontWeight: FontWeight.w500,
+        letterSpacing: 0.4,
+      ),
+    );
+
+    final picture = recorder.endRecording();
+    final rendered = await picture.toImage(width.toInt(), height.toInt());
+    final byteData = await rendered.toByteData(format: ui.ImageByteFormat.png);
+    rendered.dispose();
+    return byteData?.buffer.asUint8List();
+  } finally {
+    decodedQrImage?.dispose();
+  }
 }
 
-Future<bool> saveQrToGallery(ScanSession session) async {
-  final bytes = await renderQrPngBytes(session);
+void _paintCenteredText(
+  Canvas canvas, {
+  required String text,
+  required double y,
+  required double maxWidth,
+  required TextStyle style,
+}) {
+  final tp = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textAlign: TextAlign.center,
+    textDirection: TextDirection.ltr,
+    maxLines: 2,
+    ellipsis: '…',
+  )..layout(maxWidth: maxWidth);
+  tp.paint(canvas, Offset((720 - tp.width) / 2, y));
+}
+
+Future<bool> saveQrCardToGallery({
+  required ScanSession session,
+  required String platform,
+  required String footerHint,
+  String? methodLabel,
+}) async {
+  final bytes = await renderQrCardPngBytes(
+    session: session,
+    platform: platform,
+    footerHint: footerHint,
+    methodLabel: methodLabel,
+  );
   if (bytes == null || bytes.isEmpty) return false;
   var hasAccess = await Gal.hasAccess(toAlbum: false);
   if (!hasAccess) {
     hasAccess = await Gal.requestAccess(toAlbum: false);
   }
   if (!hasAccess) return false;
-  final name = 'prismaura_qr_${DateTime.now().millisecondsSinceEpoch}';
+  final name = 'prismaura_login_${DateTime.now().millisecondsSinceEpoch}';
   await Gal.putImageBytes(bytes, name: name);
   return true;
 }
 
-Future<QrActionResult> executeQrLoginAction(
-  QrLoginAction action,
-  ScanSession session,
-) async {
-  switch (action.kind) {
-    case QrLoginActionKind.directLaunch:
-      for (final uri in action.launchUris) {
-        try {
-          final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-          if (ok) {
-            return const QrActionResult(
-              success: true,
-              launchedApp: true,
-              message: '已拉起对应 App，确认登录后切回 PrismAura 即可',
-            );
-          }
-        } catch (_) {}
-      }
-      return const QrActionResult(
-        success: false,
-        message: '未能直接拉起对应 App，请点下方「保存二维码」或直接扫码',
-      );
+Future<QrActionResult> executeQrLoginAction({
+  required QrLoginAction action,
+  required ScanSession session,
+  required String platform,
+  String? methodLabel,
+}) async {
+  var saved = false;
+  try {
+    saved = await saveQrCardToGallery(
+      session: session,
+      platform: platform,
+      footerHint: action.cardFooterHint,
+      methodLabel: methodLabel,
+    );
+  } catch (_) {}
 
-    case QrLoginActionKind.saveAndOpenScanner:
-      var saved = false;
-      try {
-        saved = await saveQrToGallery(session);
-      } catch (_) {}
-      var launched = false;
-      if (action.scannerUri != null) {
-        try {
-          launched = await launchUrl(
-            action.scannerUri!,
-            mode: LaunchMode.externalApplication,
-          );
-        } catch (_) {}
-      }
-      if (saved && launched) {
-        return const QrActionResult(
+  if (!saved) {
+    return const QrActionResult(
+      success: false,
+      message: '保存相册失败，请检查相册权限后重试',
+    );
+  }
+
+  if (action.kind == QrLoginActionKind.saveOnly || action.launchUris.isEmpty) {
+    return const QrActionResult(
+      success: true,
+      savedToGallery: true,
+      message: '二维码卡片已保存到相册',
+    );
+  }
+
+  for (final uri in action.launchUris) {
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (ok) {
+        final msg = action.kind == QrLoginActionKind.saveAndOpenScanner
+            ? '卡片已存相册并打开${action.targetAppName}扫一扫，选相册第 1 张即可'
+            : '卡片已存相册并打开${action.targetAppName}，点扫一扫选相册第 1 张即可';
+        return QrActionResult(
           success: true,
           savedToGallery: true,
           launchedApp: true,
-          message: '二维码已存相册并打开扫一扫，选择相册第一张即可确认登录',
+          message: msg,
         );
       }
-      if (saved) {
-        return const QrActionResult(
-          success: true,
-          savedToGallery: true,
-          message: '二维码已保存到相册，请打开微信扫一扫识别相册第一张',
-        );
-      }
-      return const QrActionResult(
-        success: false,
-        message: '保存相册失败，请检查相册权限或直接扫码登录',
-      );
-
-    case QrLoginActionKind.saveOnly:
-      try {
-        final saved = await saveQrToGallery(session);
-        return QrActionResult(
-          success: saved,
-          savedToGallery: saved,
-          message: saved ? '高清二维码已保存到相册' : '保存相册失败，请检查相册权限',
-        );
-      } catch (_) {
-        return const QrActionResult(
-          success: false,
-          message: '保存相册失败，请检查相册权限',
-        );
-      }
+    } catch (_) {}
   }
+
+  return QrActionResult(
+    success: true,
+    savedToGallery: true,
+    message: '二维码卡片已存相册，请手动打开${action.targetAppName}扫一扫识别',
+  );
 }

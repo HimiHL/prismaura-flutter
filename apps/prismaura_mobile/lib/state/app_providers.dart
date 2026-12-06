@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 import 'package:prismaura_js_engine/prismaura_js_engine.dart';
 import 'package:prismaura_player/prismaura_player.dart';
@@ -33,6 +35,22 @@ final playerEngineProvider = Provider<PrismauraPlayerEngine>((ref) {
   return engine;
 });
 
+final audioDiskCacheProvider = Provider<AudioDiskCache>((ref) {
+  final storage = ref.watch(storageProvider);
+  final savedMb =
+      (storage.loadSettings()['audioCacheMaxMb'] as num?)?.toInt() ?? 1024;
+  final cache = AudioDiskCache(
+    directoryProvider: () async {
+      final base = await getApplicationCacheDirectory();
+      return Directory('${base.path}${Platform.pathSeparator}audio_cache');
+    },
+    maxBytes: savedMb * 1024 * 1024,
+  );
+  unawaited(cache.ensureInitialized());
+  ref.onDispose(cache.dispose);
+  return cache;
+});
+
 // --- Theme & Preferences ---
 
 class SettingsState {
@@ -40,35 +58,43 @@ class SettingsState {
     this.themeId = AuroraThemeId.dark,
     this.preferredQuality = 'high',
     this.closeToTray = true,
+    this.audioCacheMaxMb = 1024,
   });
 
   final AuroraThemeId themeId;
   final String preferredQuality;
   final bool closeToTray;
+  final int audioCacheMaxMb;
 
   SettingsState copyWith({
     AuroraThemeId? themeId,
     String? preferredQuality,
     bool? closeToTray,
+    int? audioCacheMaxMb,
   }) =>
       SettingsState(
         themeId: themeId ?? this.themeId,
         preferredQuality: preferredQuality ?? this.preferredQuality,
         closeToTray: closeToTray ?? this.closeToTray,
+        audioCacheMaxMb: audioCacheMaxMb ?? this.audioCacheMaxMb,
       );
 }
 
 class SettingsNotifier extends StateNotifier<SettingsState> {
-  SettingsNotifier(this._storage) : super(_load(_storage));
+  SettingsNotifier(this._storage, this._diskCache) : super(_load(_storage));
 
   final PrismauraStorage _storage;
+  final AudioDiskCache _diskCache;
 
   static SettingsState _load(PrismauraStorage storage) {
     final map = storage.loadSettings();
+    final rawCacheMb = map['audioCacheMaxMb'];
     return SettingsState(
       themeId: AuroraThemeId.fromKey(map['theme']?.toString()),
       preferredQuality: map['quality']?.toString() ?? 'high',
       closeToTray: map['closeToTray'] is bool ? map['closeToTray'] as bool : true,
+      audioCacheMaxMb:
+          rawCacheMb is num ? rawCacheMb.toInt().clamp(0, 10240) : 1024,
     );
   }
 
@@ -77,6 +103,7 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
       'theme': state.themeId.key,
       'quality': state.preferredQuality,
       'closeToTray': state.closeToTray,
+      'audioCacheMaxMb': state.audioCacheMaxMb,
     });
   }
 
@@ -95,14 +122,25 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
     _persist();
   }
 
+  Future<void> setAudioCacheMaxMb(int mb) async {
+    final clamped = mb.clamp(0, 10240);
+    state = state.copyWith(audioCacheMaxMb: clamped);
+    _persist();
+    await _diskCache.setMaxBytes(clamped * 1024 * 1024);
+  }
+
   void reloadFromStorage() {
     state = _load(_storage);
+    unawaited(_diskCache.setMaxBytes(state.audioCacheMaxMb * 1024 * 1024));
   }
 }
 
 final settingsProvider =
     StateNotifierProvider<SettingsNotifier, SettingsState>((ref) {
-  return SettingsNotifier(ref.watch(storageProvider));
+  return SettingsNotifier(
+    ref.watch(storageProvider),
+    ref.watch(audioDiskCacheProvider),
+  );
 });
 
 // --- Plugins & Subscriptions ---
@@ -583,10 +621,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   bool _pendingForceRefresh = false;
   Duration? _pendingResumePos;
   final Map<int, Completer<void>> _switchWaiters = {};
+  Timer? _diskCacheTimer;
+  bool _playingFromDiskCache = false;
 
   PrismauraPlayerEngine get _player => _ref.read(playerEngineProvider);
   PluginManager get _manager => _ref.read(pluginManagerProvider);
   PrismauraStorage get _storage => _ref.read(storageProvider);
+  AudioDiskCache get _diskCache => _ref.read(audioDiskCacheProvider);
 
   void _init() {
     final savedVol = double.tryParse(_storage.getKv('playback_volume') ?? '');
@@ -607,12 +648,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         duration: _queue.currentTrack?.duration ?? Duration.zero,
         isPersonalRadar: _queue.isPersonalRadar,
       );
+      _syncPlayerRepeatMode();
       // Silently warm up restored current track + next 3 / prev 2 on background Isolate!
       unawaited(_warmupRestoredQueue(_playToken));
     }
 
     _subs.add(_player.playingStream.listen((playing) {
       if (_switching) {
+        // Never swallow playing=true from the newly opened track; only ignore
+        // trailing playing=false from the previous track while switching.
         if (playing && !_userPaused) {
           _wasPlaying = true;
           state = state.copyWith(isPlaying: true, isBuffering: false);
@@ -646,27 +690,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       final now = DateTime.now().millisecondsSinceEpoch;
 
       // Reject stale position ticks from the previous track for 700ms after opening
-      // a new track from 0:00.
+      // a new track from 0:00 (prevents "4:12 / 4:59" position bleed on track switch).
       if (_expectedStartPos == Duration.zero &&
           now - _trackOpenedAtMs < 700 &&
           pos > const Duration(seconds: 3)) {
         return;
       }
 
-      // Seamless zero-reload single-track repeat: seek back to 0:00 from mpv's
-      // in-memory back-buffer 350ms BEFORE EOF so libmpv never tears down the stream!
-      if (_queue.order == PlaybackOrder.repeatOne &&
-          state.isPlaying &&
-          state.duration > const Duration(seconds: 5) &&
-          pos >= state.duration - const Duration(milliseconds: 350) &&
-          now - _lastRepeatSeekMs > 1500) {
-        _lastRepeatSeekMs = now;
-        debugPrint('[PrismAura Playback] seamless RAM repeatOne -> seek(0)');
-        unawaited(_player.seek(Duration.zero));
-        return;
-      }
-
-      // 15s before EOF: ensure the +1 next track has a fresh signed URL.
+      // 15s before EOF: ensure the +1 next track has a fresh (<35s old) signed URL
+      // so short-TTL CDNs like kuwo.cn (60s expiry) never fail with "Error decoding audio."!
       if (_queue.order != PlaybackOrder.repeatOne &&
           state.isPlaying &&
           state.duration > const Duration(seconds: 25) &&
@@ -676,8 +708,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         unawaited(_refreshImmediateNextIfStale(_playToken));
       }
 
-      // Throttle UI state updates to ~4Hz (250ms) and avoid periodic SQLite writes
-      // during continuous playback (saves battery, CPU & flash I/O on mobile).
+      // Throttle UI state updates to ~4Hz (250ms) to keep CPU flat & near-0%
+      // (WordLyricView uses its own local wall-clock 60fps interpolation).
+      // Zero SQLite writes during continuous playback; snapshots persist on
+      // track switch, pause, order change, and app quit.
       if (now - _lastPositionUiMs >= 250 ||
           (pos - state.position).abs() >= const Duration(seconds: 1)) {
         _lastPositionUiMs = now;
@@ -709,7 +743,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _subs.add(_player.errorStream.listen((err) {
       final msg = err.trim();
       if (msg.isEmpty) return;
-      // Ignore benign FFmpeg AVERROR_EXIT (0xdfb9b0bb) emitted on track switch / seek.
+      // Ignore benign FFmpeg AVERROR_EXIT (0xdfb9b0bb) emitted when libmpv
+      // aborts an in-flight TCP read on track switch / seek, or teardown noise.
       if (_switching ||
           msg.contains('0xdfb9b0bb') ||
           msg.contains('AVERROR_EXIT')) {
@@ -718,6 +753,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       debugPrint('[PrismAura Playback] player error: $msg');
       final cur = _queue.currentTrack;
+      // Auto-heal expired cached signed URLs at most ONCE per track (never infinite loop!).
       if (cur != null) {
         if (_retriedErrorTrackKey != cur.key) {
           _retriedErrorTrackKey = cur.key;
@@ -746,12 +782,14 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   void _onTrackEnded() {
     if (_queue.order == PlaybackOrder.repeatOne) {
       final now = DateTime.now().millisecondsSinceEpoch;
-      if (now - _lastRepeatSeekMs > 1500) {
-        _lastRepeatSeekMs = now;
-        unawaited(_player.seek(Duration.zero).then((_) {
-          if (!_userPaused) return _player.play();
-        }));
-      }
+      if (now - _lastRepeatSeekMs < 800) return;
+      _lastRepeatSeekMs = now;
+      if (_queue.currentTrack == null) return;
+      // Re-open cleanly at 0:00: if disk cache finished while playing, this
+      // immediately hands off to the local file for zero-network C-level looping;
+      // otherwise it cleanly restarts without ever stalling at EOF.
+      debugPrint('[PrismAura Playback] repeatOne EOF -> clean restart');
+      unawaited(_playCurrent(resumePos: Duration.zero));
       return;
     }
     if (_handledCompleteToken == _playToken) return;
@@ -934,9 +972,21 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _storage.setKv('playback_volume', clamped.toStringAsFixed(1));
   }
 
+  void _syncPlayerRepeatMode() {
+    // Only use native libmpv PlaylistMode.single when backed by a local disk file;
+    // for remote HTTP streams, let EOF fire cleanly so _onTrackEnded can hand off
+    // to the newly cached local file (or cleanly refresh an expired URL) without stalling.
+    unawaited(
+      _player.setRepeatOne(
+        _queue.order == PlaybackOrder.repeatOne && _playingFromDiskCache,
+      ),
+    );
+  }
+
   void cycleOrder() {
     final nextOrder = _queue.cycleOrder();
     state = state.copyWith(order: nextOrder);
+    _syncPlayerRepeatMode();
     _saveSnapshot();
     // Immediately prefetch the newly ordered upcoming tracks (especially on entering shuffle).
     if (_hasOpenedCurrentTrack) {
@@ -971,17 +1021,21 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     final track = _queue.currentTrack;
     if (track == null) return Future.value();
     final token = ++_playToken;
+    _diskCacheTimer?.cancel();
+    _diskCacheTimer = null;
+    _diskCache.cancelActiveDownload();
+    _playingFromDiskCache = false;
     _pendingForceRefresh = forceRefresh;
     _pendingResumePos = resumePos;
     _userPaused = false;
     _wasPlaying = false;
     _switching = true;
     _hasOpenedCurrentTrack = false;
+
     if (!forceRefresh) {
       _retriedErrorTrackKey = null;
       _retriedErrorCount = 0;
     }
-
     final preferredQuality = _ref.read(settingsProvider).preferredQuality;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final poolKey = '${track.key}|$preferredQuality';
@@ -1082,6 +1136,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     Duration? resumePos,
   }) async {
     if (token != _playToken) return;
+    if (!forceRefresh) {
+      _retriedErrorTrackKey = null;
+      _retriedErrorCount = 0;
+    }
     final preferredQuality = _ref.read(settingsProvider).preferredQuality;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final poolKey = '${track.key}|$preferredQuality';
@@ -1092,8 +1150,23 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     String? primaryError;
     try {
       MediaSource? source;
+      var fromDiskCache = false;
       if (!forceRefresh) {
-        if (instantHit != null && nowMs < instantHit.expiresAtMs) {
+        final diskHit = await _diskCache.getCachedAudio(
+          track.key,
+          preferredQuality,
+        );
+        if (token != _playToken) return;
+        if (diskHit != null) {
+          source = MediaSource(
+            url: diskHit.path,
+            quality: diskHit.actualQuality,
+          );
+          fromDiskCache = true;
+          debugPrint(
+            '[PrismAura Playback] DISK CACHE HIT "${track.title}" (${diskHit.actualQuality})',
+          );
+        } else if (instantHit != null && nowMs < instantHit.expiresAtMs) {
           source = instantHit.source;
           debugPrint('[PrismAura Playback] INSTANT PREFETCH HIT for "${track.title}"');
         } else if (_inflightPrefetch.containsKey(poolKey)) {
@@ -1150,11 +1223,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         return;
       }
 
-      // Cache the current track's resolved URL so switching Next -> Prev is instant.
-      _putPrefetchPool(poolKey, source);
+      if (!fromDiskCache) {
+        // Cache the current track's resolved URL so switching Next -> Prev is instant.
+        _putPrefetchPool(poolKey, source);
+      }
+      _playingFromDiskCache = fromDiskCache;
+      _syncPlayerRepeatMode();
 
       debugPrint(
-        '[PrismAura Playback] opening url=${source.url} quality=${source.quality} ekey=${source.ekey != null} cek=${source.cek != null} headers=${source.effectiveHeaders.keys.toList()}',
+        '[PrismAura Playback] opening url=${source.url} quality=${source.quality} disk=$fromDiskCache ekey=${source.ekey != null} cek=${source.cek != null} headers=${source.effectiveHeaders.keys.toList()}',
       );
       _expectedStartPos = resumePos ?? Duration.zero;
       _trackOpenedAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -1175,9 +1252,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         _wasPlaying = false;
         state = state.copyWith(isPlaying: false, isBuffering: false);
       } else {
+        // Ensure libmpv unpauses cleanly even if a prior pause() or EOF state raced with open().
         await _player.play();
         _wasPlaying = true;
         state = state.copyWith(isPlaying: true, isBuffering: false);
+        if (!fromDiskCache && _diskCache.enabled) {
+          _scheduleDiskCache(token, track, preferredQuality, source);
+        }
       }
 
       // Prioritize prefetching next 3 + prev 2 BEFORE lyrics on the background Isolate!
@@ -1289,9 +1370,27 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     final preferredQuality = _ref.read(settingsProvider).preferredQuality;
     final plugins = _ref.read(pluginsProvider);
 
-    // 1. Warm up the restored current track first so clicking Play is instant.
+    // 1. Warm up the restored current track first (disk cache first, then plugin).
     final curPlugin = plugins.byId(current.pluginId);
-    if (curPlugin != null && curPlugin.enabled) {
+    final diskHit = await _diskCache.getCachedAudio(current.key, preferredQuality);
+    if (diskHit != null && token == _playToken && !_hasOpenedCurrentTrack) {
+      _playingFromDiskCache = true;
+      _syncPlayerRepeatMode();
+      state = state.copyWith(activeQuality: diskHit.actualQuality);
+      await _player.playAudioSource(
+        MediaSource(url: diskHit.path, quality: diskHit.actualQuality),
+        startPosition: state.position,
+        autoPlay: false,
+      );
+      if (token == _playToken) {
+        _hasOpenedCurrentTrack = true;
+        _userPaused = true;
+        unawaited(_loadLyrics(curPlugin, current, token));
+        debugPrint(
+          '[PrismAura Startup Warmup] pre-opened local disk cache "${current.title}"!',
+        );
+      }
+    } else if (curPlugin != null && curPlugin.enabled) {
       final poolKey = '${current.key}|$preferredQuality';
       debugPrint('[PrismAura Startup Warmup] starting "${current.title}"...');
       try {
@@ -1339,6 +1438,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
   void _putPrefetchPool(String poolKey, MediaSource source) {
     _prefetchPool.remove(poolKey);
+    // Respect plugin-declared maxAge when present; otherwise use 50s for
+    // short-TTL CDNs (kuwo.cn) and 2 min for all other sources (QQ/NetEase/Kugou/relays).
     final isShortTtlCdn = source.url.toLowerCase().contains('kuwo.cn');
     final int ttlSec = source.maxAge != null && source.maxAge! > 0
         ? source.maxAge!.clamp(30, 600).toInt()
@@ -1389,6 +1490,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     state = state.copyWith(prefetchedTrackKeys: Set.unmodifiable(keys));
   }
 
+  /// Refreshes ONLY the immediate +1 next track ~15s before EOF if its cached
+  /// URL is missing or expiring soon, guaranteeing instant zero-retry auto-next.
   Future<void> _refreshImmediateNextIfStale(int token) async {
     final adj = _queue.adjacentIndices(nextCount: 1, prevCount: 0);
     if (adj.isEmpty) return;
@@ -1400,6 +1503,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     final poolKey = '${nextTrack.key}|$preferredQuality';
     final existing = _prefetchPool[poolKey];
     final now = DateTime.now().millisecondsSinceEpoch;
+    // Already fresh for at least 25 more seconds -> no work needed!
     if (existing != null && existing.expiresAtMs - now > 25000) return;
     if (_inflightPrefetch.containsKey(poolKey)) return;
 
@@ -1564,8 +1668,38 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }
   }
 
+  void _scheduleDiskCache(
+    int token,
+    MusicItem track,
+    String preferredQuality,
+    MediaSource source,
+  ) {
+    _diskCacheTimer?.cancel();
+    // Wait 5s of stable playback before writing to disk so rapid skips do 0 IO.
+    _diskCacheTimer = Timer(const Duration(seconds: 5), () {
+      if (token != _playToken || _userPaused || !state.isPlaying) return;
+      unawaited(
+        _diskCache
+            .cacheTrack(
+              trackKey: track.key,
+              preferredQuality: preferredQuality,
+              source: source,
+            )
+            .then((hit) {
+          if (hit != null) {
+            debugPrint(
+              '[PrismAura DiskCache] cached "${track.title}" (${hit.actualQuality})',
+            );
+          }
+        }),
+      );
+    });
+  }
+
   @override
   void dispose() {
+    _diskCacheTimer?.cancel();
+    _diskCache.cancelActiveDownload();
     for (final s in _subs) {
       s.cancel();
     }

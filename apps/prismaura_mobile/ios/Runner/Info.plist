@@ -61,12 +61,18 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>orpheus</string>
+		<string>orpheuswidget</string>
 		<string>bilibili</string>
 		<string>mqqapi</string>
 		<string>mqq</string>
 		<string>weixin</string>
 		<string>wechat</string>
 		<string>qqmusic</string>
+		<string>kugouURL</string>
+		<string>kugou</string>
+		<string>com.kuwo.kwmusic.kwmusicForKwsing</string>
+		<string>kuwo</string>
+		<string>qswyy</string>
 	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于将登录二维码保存到相册，以便在微信或 QQ 中快速识别登录。</string>

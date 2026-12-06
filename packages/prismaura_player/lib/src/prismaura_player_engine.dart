@@ -133,9 +133,11 @@ class PrismauraPlayerEngine {
     }
 
     String openUrl = source.url;
-    Map<String, String> headers = source.effectiveHeaders;
+    final isRemote =
+        openUrl.startsWith('http://') || openUrl.startsWith('https://');
+    Map<String, String> headers = isRemote ? source.effectiveHeaders : const {};
 
-    if (source.ekey != null && source.ekey!.trim().isNotEmpty) {
+    if (isRemote && source.ekey != null && source.ekey!.trim().isNotEmpty) {
       final cipher = Qmc2Cipher.fromEkey(source.ekey!);
       openUrl = await _proxy.register(
         targetUrl: source.url,
@@ -143,7 +145,7 @@ class PrismauraPlayerEngine {
         qmc2Cipher: cipher,
       );
       headers = const {};
-    } else if (source.cek != null && source.cek!.trim().isNotEmpty) {
+    } else if (isRemote && source.cek != null && source.cek!.trim().isNotEmpty) {
       final hexKey = CencKey.toHex(source.cek!);
       await _setMpvProperty(native, 'demuxer-lavf-o', 'decryption_key=$hexKey');
       _hadCencKey = true;
@@ -244,7 +246,7 @@ class PrismauraPlayerEngine {
     await _setMpvProperty(platform, 'cache-secs', '30');
     await _setMpvProperty(platform, 'demuxer-readahead-secs', '30');
     await _setMpvProperty(platform, 'demuxer-max-bytes', '12582912');
-    await _setMpvProperty(platform, 'demuxer-max-back-bytes', '8388608');
+    await _setMpvProperty(platform, 'demuxer-max-back-bytes', '12582912');
   }
 
   Future<void> _setMpvProperty(

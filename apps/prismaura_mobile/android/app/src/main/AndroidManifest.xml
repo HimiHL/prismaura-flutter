@@ -56,10 +56,6 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.VIEW"/>
-            <data android:scheme="https"/>
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW"/>
             <data android:scheme="orpheus"/>
         </intent>
         <intent>
@@ -72,11 +68,35 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="mqq"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
             <data android:scheme="weixin"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="qqmusic"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="kugouURL"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="kugou"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="qswyy"/>
         </intent>
         <package android:name="com.tencent.mm"/>
         <package android:name="com.tencent.mobileqq"/>
+        <package android:name="com.tencent.qqmusic"/>
         <package android:name="com.netease.cloudmusic"/>
         <package android:name="tv.danmaku.bili"/>
+        <package android:name="com.kugou.android"/>
+        <package android:name="cn.kuwo.player"/>
+        <package android:name="com.luna.music"/>
     </queries>
 </manifest>
