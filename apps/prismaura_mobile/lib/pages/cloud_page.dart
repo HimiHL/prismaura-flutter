@@ -149,8 +149,8 @@ class _CloudPageState extends ConsumerState<CloudPage> {
             ],
           ),
           const SizedBox(height: 6),
-          PrismTabs(
-            tabs: [for (final pl in plugins) friendlySourceLabel(pl.platform)],
+          PrismSourceSwitcher(
+            labels: [for (final pl in plugins) friendlySourceLabel(pl.platform)],
             selectedIndex:
                 plugins.indexWhere((pl) => pl.id == active.id).clamp(0, plugins.length - 1),
             onChanged: (i) => _load(plugins[i]),

@@ -30,12 +30,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   int _typeIndex = 0;
   String? _activePluginId;
   String _lastOrderSig = '';
+  String _searchedQuery = '';
+  int _searchGen = 0;
   List<HotSearchItem> _hotItems = [];
   final Map<String, List<dynamic>> _results = {};
   final Map<String, int> _nextPages = {};
   final Map<String, bool> _isEnds = {};
   final Map<String, String> _errors = {};
-  bool _searching = false;
+  final Set<String> _searchingIds = {};
 
   String get _searchType => _types[_typeIndex];
 
@@ -110,50 +112,42 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         .enabledPlugins
         .where((p) => p.meta.supportsSearchType(_searchType))
         .toList();
+    final gen = ++_searchGen;
+    final target = plugins.where((p) => p.id == _activePluginId).firstOrNull ??
+        plugins.firstOrNull;
     setState(() {
-      _searching = true;
+      _searchedQuery = clean;
       _results.clear();
       _nextPages.clear();
       _isEnds.clear();
       _errors.clear();
-      if (plugins.isNotEmpty && !plugins.any((p) => p.id == _activePluginId)) {
-        _activePluginId = plugins.first.id;
-      }
+      _searchingIds.clear();
+      _activePluginId = target?.id;
     });
-    final manager = ref.read(pluginManagerProvider);
-    await Future.wait(plugins.map((p) async {
-      try {
-        final res = await manager.search(p, query: clean, type: _searchType, page: 1);
-        if (!mounted) return;
-        setState(() {
-          _results[p.id] = List.of(res.data);
-          _isEnds[p.id] = res.isEnd;
-          if (res.nextPage != null) _nextPages[p.id] = res.nextPage!;
-        });
-      } catch (e) {
-        if (!mounted) return;
-        setState(() => _errors[p.id] = '$e');
-      }
-    }));
-    if (mounted) setState(() => _searching = false);
+    if (target != null) {
+      await _searchPlugin(target, clean, gen);
+    }
   }
 
-  Future<void> _retryPlugin(InstalledPlugin plugin) async {
-    final query = _controller.text.trim();
-    if (query.isEmpty) return;
+  Future<void> _searchPlugin(
+    InstalledPlugin plugin,
+    String query,
+    int gen,
+  ) async {
+    if (query.isEmpty || gen != _searchGen) return;
+    if (_searchingIds.contains(plugin.id)) return;
     setState(() {
       _errors.remove(plugin.id);
-      _searching = true;
+      _searchingIds.add(plugin.id);
     });
     try {
-      final manager = ref.read(pluginManagerProvider);
-      final res = await manager.search(
-        plugin,
-        query: query,
-        type: _searchType,
-        page: 1,
-      );
-      if (!mounted) return;
+      final res = await ref.read(pluginManagerProvider).search(
+            plugin,
+            query: query,
+            type: _searchType,
+            page: 1,
+          );
+      if (!mounted || gen != _searchGen) return;
       setState(() {
         _results[plugin.id] = List.of(res.data);
         _isEnds[plugin.id] = res.isEnd;
@@ -163,37 +157,73 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           _nextPages.remove(plugin.id);
         }
         _errors.remove(plugin.id);
-        _searching = false;
       });
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _errors[plugin.id] = '$e';
-        _searching = false;
-      });
+      if (!mounted || gen != _searchGen) return;
+      setState(() => _errors[plugin.id] = '$e');
+    } finally {
+      if (mounted && gen == _searchGen) {
+        setState(() => _searchingIds.remove(plugin.id));
+      }
     }
   }
 
+  void _selectSourcePlugin(InstalledPlugin plugin, {int? animateToPage}) {
+    setState(() => _activePluginId = plugin.id);
+    if (animateToPage != null && _sourcePageCtrl.hasClients) {
+      final curPage = _sourcePageCtrl.page?.round() ?? 0;
+      if ((animateToPage - curPage).abs() > 1) {
+        // Jump directly when skipping across multiple tabs so intermediate pages
+        // do not fire onPageChanged and trigger unnecessary searches.
+        _sourcePageCtrl.jumpToPage(animateToPage);
+      } else {
+        _sourcePageCtrl.animateToPage(
+          animateToPage,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+    if (_searchedQuery.isNotEmpty &&
+        !_results.containsKey(plugin.id) &&
+        !_errors.containsKey(plugin.id) &&
+        !_searchingIds.contains(plugin.id)) {
+      _searchPlugin(plugin, _searchedQuery, _searchGen);
+    }
+  }
+
+  Future<void> _retryPlugin(InstalledPlugin plugin) async {
+    final query = _searchedQuery.isNotEmpty ? _searchedQuery : _controller.text.trim();
+    if (query.isEmpty) return;
+    await _searchPlugin(plugin, query, _searchGen);
+  }
+
   Future<void> _loadMore(InstalledPlugin plugin) async {
+    if (_searchingIds.contains(plugin.id)) return;
+    final gen = _searchGen;
+    final query = _searchedQuery.isNotEmpty ? _searchedQuery : _controller.text.trim();
+    if (query.isEmpty) return;
     final nextPage = _nextPages[plugin.id] ?? 2;
-    setState(() => _searching = true);
+    setState(() => _searchingIds.add(plugin.id));
     try {
       final res = await ref.read(pluginManagerProvider).search(
             plugin,
-            query: _controller.text.trim(),
+            query: query,
             type: _searchType,
             page: nextPage,
           );
-      if (!mounted) return;
+      if (!mounted || gen != _searchGen) return;
       setState(() {
         _results.putIfAbsent(plugin.id, () => []).addAll(res.data);
         _isEnds[plugin.id] = res.isEnd;
         if (res.nextPage != null) _nextPages[plugin.id] = res.nextPage!;
       });
     } catch (e) {
-      if (mounted) setState(() => _errors[plugin.id] = '$e');
+      if (mounted && gen == _searchGen) setState(() => _errors[plugin.id] = '$e');
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && gen == _searchGen) {
+        setState(() => _searchingIds.remove(plugin.id));
+      }
     }
   }
 
@@ -217,7 +247,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     final orderChanged = _lastOrderSig.isNotEmpty && _lastOrderSig != orderSig;
     _lastOrderSig = orderSig;
     if (orderChanged &&
-        _results.isNotEmpty &&
+        _searchedQuery.isNotEmpty &&
         plugins.isNotEmpty &&
         _sourcePageCtrl.hasClients &&
         (_sourcePageCtrl.page?.round() ?? 0) != activeSourceIndex) {
@@ -254,7 +284,13 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                   onSubmitted: _runSearch,
                   onClear: () {
                     _controller.clear();
-                    setState(() => _results.clear());
+                    setState(() {
+                      _searchGen++;
+                      _searchedQuery = '';
+                      _results.clear();
+                      _errors.clear();
+                      _searchingIds.clear();
+                    });
                   },
                 ),
               ),
@@ -286,31 +322,24 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               }
             },
           ),
-          if (plugins.isNotEmpty && _results.isNotEmpty) ...[
+          if (plugins.isNotEmpty && _searchedQuery.isNotEmpty) ...[
             const SizedBox(height: 4),
-            PrismTabs(
-              tabs: [
+            PrismSourceSwitcher(
+              labels: [
                 for (final pl in plugins)
-                  '${friendlySourceLabel(pl.platform)} (${_results[pl.id]?.length ?? 0})',
+                  _results.containsKey(pl.id)
+                      ? '${friendlySourceLabel(pl.platform)} (${_results[pl.id]!.length})'
+                      : friendlySourceLabel(pl.platform),
               ],
               selectedIndex: plugins
                   .indexWhere((pl) => pl.id == active?.id)
                   .clamp(0, plugins.length - 1),
-              onChanged: (i) {
-                setState(() => _activePluginId = plugins[i].id);
-                if (_sourcePageCtrl.hasClients) {
-                  _sourcePageCtrl.animateToPage(
-                    i,
-                    duration: const Duration(milliseconds: 260),
-                    curve: Curves.easeOutCubic,
-                  );
-                }
-              },
+              onChanged: (i) => _selectSourcePlugin(plugins[i], animateToPage: i),
             ),
           ],
           const SizedBox(height: 8),
           Expanded(
-            child: _results.isEmpty && !_searching
+            child: _searchedQuery.isEmpty
                 ? PageView.builder(
                     controller: _typePageCtrl,
                     itemCount: _types.length,
@@ -326,8 +355,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                     : PageView.builder(
                         controller: _sourcePageCtrl,
                         itemCount: plugins.length,
-                        onPageChanged: (i) =>
-                            setState(() => _activePluginId = plugins[i].id),
+                        onPageChanged: (i) => _selectSourcePlugin(plugins[i]),
                         itemBuilder: (_, i) =>
                             _resultsView(plugins[i], p, bottom),
                       ),
@@ -395,11 +423,6 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   }
 
   Widget _resultsView(InstalledPlugin? plugin, PrismPalette p, double bottom) {
-    if (_searching && (plugin == null || (_results[plugin.id]?.isEmpty ?? true))) {
-      return _searchType == 'music'
-          ? const PrismTrackListSkeleton()
-          : PrismMediaGridSkeleton(count: 8, circular: _searchType == 'artist');
-    }
     if (plugin == null) {
       return Padding(
         padding: EdgeInsets.only(bottom: bottom),
@@ -408,8 +431,16 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                 style: TextStyle(color: p.textSecondary))),
       );
     }
-    final err = _errors[plugin.id];
+    final isLoading = _searchingIds.contains(plugin.id);
     final items = _results[plugin.id] ?? const [];
+    final hasResult = _results.containsKey(plugin.id);
+    final err = _errors[plugin.id];
+    if ((isLoading || (!hasResult && err == null && _searchedQuery.isNotEmpty)) &&
+        items.isEmpty) {
+      return _searchType == 'music'
+          ? const PrismTrackListSkeleton()
+          : PrismMediaGridSkeleton(count: 8, circular: _searchType == 'artist');
+    }
     if (err != null && items.isEmpty) {
       return Padding(
         padding: EdgeInsets.only(bottom: bottom),
@@ -461,9 +492,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Center(
                 child: PrismButton(
-                  label: _searching ? '加载中…' : '加载更多',
+                  label: isLoading ? '加载中…' : '加载更多',
                   compact: true,
-                  onPressed: _searching ? null : () => _loadMore(plugin),
+                  onPressed: isLoading ? null : () => _loadMore(plugin),
                 ),
               ),
             );

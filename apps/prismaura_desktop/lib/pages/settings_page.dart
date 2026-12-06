@@ -156,6 +156,202 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  Future<void> _refreshSubscription(PluginSubscription sub) async {
+    try {
+      final res = await ref
+          .read(pluginsProvider.notifier)
+          .addOrRefreshSubscription(sub.name, sub.url, existingId: sub.id);
+      if (!mounted) return;
+      final suffix = res.failed > 0 ? '（点击顶部进度可查看失败原因）' : '';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '订阅「${sub.name}」同步完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个$suffix',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('订阅「${sub.name}」同步失败：$e')),
+      );
+    }
+  }
+
+  void _openSyncProgressDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Consumer(
+        builder: (ctx, dialogRef, _) {
+          final p = PrismPalette.of(ctx);
+          final state = dialogRef.watch(pluginsProvider);
+          final prog = state.syncProgress;
+          return AlertDialog(
+            title: Text(
+              prog != null ? '同步进度 · ${prog.title}' : '插件同步进度',
+            ),
+            content: SizedBox(
+              width: 460,
+              child: prog == null
+                  ? Text(
+                      state.busy ? '正在安装或解析插件，请稍候…' : '当前没有进行中的同步任务',
+                      style: TextStyle(color: p.textSecondary),
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                prog.fatalError != null
+                                    ? '同步失败'
+                                    : prog.finished
+                                        ? '同步已完成'
+                                        : (prog.currentName.isNotEmpty
+                                            ? '正在同步：${prog.currentName}'
+                                            : '正在准备…'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (prog.total > 0)
+                              Text(
+                                '${prog.completed} / ${prog.total}',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: p.textMuted,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: prog.finished ? 1.0 : prog.fraction,
+                            minHeight: 6,
+                            backgroundColor: p.border,
+                            valueColor: AlwaysStoppedAnimation(
+                              prog.fatalError != null
+                                  ? const Color(0xFFEF4444)
+                                  : p.accent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          '成功 ${prog.succeeded} 个 · 失败 ${prog.failed} 个',
+                          style: TextStyle(fontSize: 12.5, color: p.textSecondary),
+                        ),
+                        if (prog.fatalError != null) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: const Color(0x18EF4444),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              prog.fatalError!,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFFEF4444),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (prog.failures.isNotEmpty) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            '失败详情 (${prog.failures.length})',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: p.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 200),
+                            child: ListView.separated(
+                              shrinkWrap: true,
+                              itemCount: prog.failures.length,
+                              separatorBuilder: (_, __) =>
+                                  Divider(color: p.border, height: 10),
+                              itemBuilder: (_, idx) {
+                                final f = prog.failures[idx];
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      f.name,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      f.error,
+                                      maxLines: 3,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+            ),
+            actions: [
+              if (state.busy)
+                PrismButton(
+                  label: '停止同步',
+                  compact: true,
+                  onPressed: () {
+                    dialogRef
+                        .read(pluginsProvider.notifier)
+                        .cancelActiveSubscriptionSync();
+                    Navigator.pop(ctx);
+                  },
+                ),
+              if (prog != null && prog.finished)
+                PrismButton(
+                  label: '清除记录',
+                  compact: true,
+                  onPressed: () {
+                    dialogRef.read(pluginsProvider.notifier).clearSyncProgress();
+                    Navigator.pop(ctx);
+                  },
+                ),
+              PrismButton(
+                label: '关闭',
+                primary: true,
+                compact: true,
+                onPressed: () => Navigator.pop(ctx),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _exportBackup() async {
     final json = ref.read(libraryProvider.notifier).exportBackupJson();
     final savePath = await FilePicker.platform.saveFile(
@@ -411,21 +607,79 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 onChanged: (idx) => setState(() => _tab = idx),
               ),
               const Spacer(),
-              if (pluginsState.busy)
+              if (pluginsState.busy || pluginsState.syncProgress != null)
                 Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: p.accent),
-                      ),
-                      const SizedBox(width: 6),
-                      Text('同步中…',
-                          style: TextStyle(fontSize: 12, color: p.textMuted)),
-                    ],
+                  padding: const EdgeInsets.only(right: 10),
+                  child: Builder(
+                    builder: (context) {
+                      final prog = pluginsState.syncProgress;
+                      final hasErr = prog != null &&
+                          (prog.failed > 0 || prog.fatalError != null);
+                      final label = pluginsState.busy
+                          ? (prog != null && prog.total > 0
+                              ? '同步中 ${prog.completed}/${prog.total}'
+                              : '同步中…')
+                          : (hasErr
+                              ? '失败 ${prog.failed > 0 ? prog.failed : 1} 项 · 查看'
+                              : '同步完成 · 查看');
+                      return MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          onTap: _openSyncProgressDialog,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: hasErr
+                                  ? const Color(0x18EF4444)
+                                  : p.surface,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: hasErr
+                                    ? const Color(0x55EF4444)
+                                    : p.border,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (pluginsState.busy) ...[
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 1.8, color: p.accent),
+                                  ),
+                                  const SizedBox(width: 6),
+                                ] else ...[
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: hasErr
+                                          ? const Color(0xFFEF4444)
+                                          : const Color(0xFF22C55E),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
+                                Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: hasErr
+                                        ? const Color(0xFFEF4444)
+                                        : p.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               if (_tab != 0) ...[
@@ -694,7 +948,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             child: Row(
                               children: [
                                 Text(
-                                  plugin.platform,
+                                  friendlySourceLabel(plugin.platform),
                                   style: TextStyle(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w600,
@@ -844,13 +1098,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   tooltip: '同步更新订阅',
                   icon: Icon(Icons.sync_rounded,
                       size: 18, color: p.textSecondary),
-                  onPressed: () => ref
-                      .read(pluginsProvider.notifier)
-                      .addOrRefreshSubscription(
-                        sub.name,
-                        sub.url,
-                        existingId: sub.id,
-                      ),
+                  onPressed: () => _refreshSubscription(sub),
                 ),
                 IconButton(
                   tooltip: '删除订阅及关联插件',

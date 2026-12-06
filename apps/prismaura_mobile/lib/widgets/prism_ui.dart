@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/physics.dart';
+import 'package:prismaura_core/prismaura_core.dart';
 
 import '../theme/aurora_themes.dart';
 
@@ -37,20 +38,7 @@ const SpringDescription kPrismPillSpring = SpringDescription(
 double prismPillStretchX(double velocity) =>
     1.0 + (velocity.abs() * 0.0025).clamp(0.0, 0.015);
 
-String friendlySourceLabel(String raw) {
-  return switch (raw.trim().toLowerCase()) {
-    'qq' || 'qqmusic' || 'tx' => 'QQ',
-    'netease' || 'wy' || 'cloudmusic' => '网易云',
-    'kugou' || 'kg' => '酷狗',
-    'kuwo' || 'kw' => '酷我',
-    'migu' || 'mg' => '咪咕',
-    'qishui' => '汽水',
-    'bilibili' || 'bili' => 'B站',
-    'ximalaya' => '喜马拉雅',
-    'qianqian' => '千千',
-    _ => raw,
-  };
-}
+String friendlySourceLabel(String raw) => PluginMeta.friendlySourceLabel(raw);
 
 class PrismPillTabs extends StatefulWidget {
   const PrismPillTabs({

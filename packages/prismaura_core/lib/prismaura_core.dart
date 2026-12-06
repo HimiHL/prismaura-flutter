@@ -1,5 +1,6 @@
 export 'src/crypto/audio_head_cache.dart';
 export 'src/crypto/cenc_key.dart';
+export 'src/crypto/drm_probe.dart';
 export 'src/crypto/qmc2_cipher.dart';
 export 'src/crypto/stream_proxy.dart';
 export 'src/lyrics/lyric_models.dart';

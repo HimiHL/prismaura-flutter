@@ -145,18 +145,69 @@ final settingsProvider =
 
 // --- Plugins & Subscriptions ---
 
+class SubscriptionSyncProgress {
+  const SubscriptionSyncProgress({
+    required this.title,
+    this.total = 0,
+    this.completed = 0,
+    this.succeeded = 0,
+    this.failed = 0,
+    this.currentName = '',
+    this.finished = false,
+    this.fatalError,
+    this.failures = const [],
+  });
+
+  final String title;
+  final int total;
+  final int completed;
+  final int succeeded;
+  final int failed;
+  final String currentName;
+  final bool finished;
+  final String? fatalError;
+  final List<({String name, String error})> failures;
+
+  double? get fraction => total > 0 ? (completed / total).clamp(0.0, 1.0) : null;
+
+  SubscriptionSyncProgress copyWith({
+    String? title,
+    int? total,
+    int? completed,
+    int? succeeded,
+    int? failed,
+    String? currentName,
+    bool? finished,
+    String? fatalError,
+    List<({String name, String error})>? failures,
+  }) =>
+      SubscriptionSyncProgress(
+        title: title ?? this.title,
+        total: total ?? this.total,
+        completed: completed ?? this.completed,
+        succeeded: succeeded ?? this.succeeded,
+        failed: failed ?? this.failed,
+        currentName: currentName ?? this.currentName,
+        finished: finished ?? this.finished,
+        fatalError: fatalError ?? this.fatalError,
+        failures: failures ?? this.failures,
+      );
+}
+
 class PluginsState {
   const PluginsState({
     this.plugins = const [],
     this.subscriptions = const [],
     this.accounts = const {},
     this.busy = false,
+    this.syncProgress,
   });
 
   final List<InstalledPlugin> plugins;
   final List<PluginSubscription> subscriptions;
   final Map<String, AccountInfo> accounts;
   final bool busy;
+  final SubscriptionSyncProgress? syncProgress;
 
   List<InstalledPlugin> get enabledPlugins =>
       plugins.where((p) => p.enabled).toList();
@@ -173,12 +224,16 @@ class PluginsState {
     List<PluginSubscription>? subscriptions,
     Map<String, AccountInfo>? accounts,
     bool? busy,
+    SubscriptionSyncProgress? syncProgress,
+    bool clearSyncProgress = false,
   }) =>
       PluginsState(
         plugins: plugins ?? this.plugins,
         subscriptions: subscriptions ?? this.subscriptions,
         accounts: accounts ?? this.accounts,
         busy: busy ?? this.busy,
+        syncProgress:
+            clearSyncProgress ? null : (syncProgress ?? this.syncProgress),
       );
 }
 
@@ -192,6 +247,9 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
   final PrismauraStorage _storage;
   final PluginManager _manager;
   final Random _random = Random.secure();
+  final Set<String> _cancelledSyncIds = {};
+  String? _activeSyncSubId;
+  int _syncRunSeq = 0;
 
   String _newId(String prefix) =>
       '${prefix}_${DateTime.now().millisecondsSinceEpoch}_${_random.nextInt(9999)}';
@@ -203,14 +261,38 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
     );
   }
 
+  void clearSyncProgress() {
+    if (!state.busy && state.syncProgress != null) {
+      state = state.copyWith(clearSyncProgress: true);
+    }
+  }
+
+  /// Cancels any currently running subscription sync immediately.
+  void cancelActiveSubscriptionSync() {
+    final active = _activeSyncSubId;
+    if (active != null) {
+      _cancelledSyncIds.add(active);
+      _activeSyncSubId = null;
+    }
+    _syncRunSeq++;
+    if (state.busy || state.syncProgress != null) {
+      state = state.copyWith(busy: false, clearSyncProgress: true);
+    }
+  }
+
   Future<InstalledPlugin> installFromSource(
     String sourceCode, {
     String installUrl = '',
     String? subscriptionId,
+    bool manageBusy = true,
+    bool Function()? isCancelled,
   }) async {
-    state = state.copyWith(busy: true);
+    if (manageBusy) state = state.copyWith(busy: true);
     try {
       final meta = await _manager.describeSource(sourceCode);
+      if (isCancelled?.call() == true) {
+        throw StateError('同步已取消');
+      }
       final hash = _manager.computeSourceHash(sourceCode);
       final existing = state.plugins
           .where((p) =>
@@ -241,29 +323,39 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
         userVariables: existing?.userVariables ?? const {},
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
+      if (isCancelled?.call() == true) {
+        throw StateError('同步已取消');
+      }
       _storage.upsertPlugin(plugin);
       _manager.invalidatePluginCaches(plugin.id);
       _reload();
       return plugin;
     } finally {
-      state = state.copyWith(busy: false);
+      if (manageBusy) state = state.copyWith(busy: false);
     }
   }
 
   Future<InstalledPlugin> installFromUrl(
     String url, {
     String? subscriptionId,
+    bool manageBusy = true,
+    bool Function()? isCancelled,
   }) async {
-    state = state.copyWith(busy: true);
+    if (manageBusy) state = state.copyWith(busy: true);
     try {
       final fetched = await _manager.fetchAndDescribe(url.trim());
+      if (isCancelled?.call() == true) {
+        throw StateError('同步已取消');
+      }
       return await installFromSource(
         fetched.sourceCode,
         installUrl: url.trim(),
         subscriptionId: subscriptionId,
+        manageBusy: false,
+        isCancelled: isCancelled,
       );
     } finally {
-      state = state.copyWith(busy: false);
+      if (manageBusy) state = state.copyWith(busy: false);
     }
   }
 
@@ -272,40 +364,118 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
     String url, {
     String? existingId,
   }) async {
-    state = state.copyWith(busy: true);
+    final cleanUrl = url.trim();
+    final subTitle = name.trim().isEmpty
+        ? (Uri.tryParse(cleanUrl)?.host.isNotEmpty == true
+            ? Uri.parse(cleanUrl).host
+            : '音源订阅')
+        : name.trim();
+    final subId = existingId ?? _newId('sub');
+    final runSeq = ++_syncRunSeq;
+    _cancelledSyncIds.remove(subId);
+    _activeSyncSubId = subId;
+
+    bool cancelled() =>
+        _cancelledSyncIds.contains(subId) || runSeq != _syncRunSeq;
+
+    var progress = SubscriptionSyncProgress(
+      title: subTitle,
+      currentName: '正在拉取订阅清单…',
+    );
+    state = state.copyWith(busy: true, syncProgress: progress);
     try {
-      final subId = existingId ?? _newId('sub');
-      final entries = await _manager.fetchSubscription(url.trim());
+      final entries = await _manager.fetchSubscription(cleanUrl);
+      if (cancelled()) {
+        return (succeeded: 0, failed: 0);
+      }
       _storage.upsertSubscription(PluginSubscription(
         id: subId,
-        name: name.trim().isEmpty ? Uri.parse(url.trim()).host : name.trim(),
-        url: url.trim(),
+        name: subTitle,
+        url: cleanUrl,
         lastCheckedAtMs: DateTime.now().millisecondsSinceEpoch,
       ));
 
+      progress = progress.copyWith(total: entries.length);
+      state = state.copyWith(syncProgress: progress);
+
       var ok = 0;
       var fail = 0;
-      for (final entry in entries) {
+      final failures = <({String name, String error})>[];
+      for (var i = 0; i < entries.length; i++) {
+        if (cancelled()) break;
+        final entry = entries[i];
+        final label = entry.name.trim().isNotEmpty
+            ? entry.name.trim()
+            : (Uri.tryParse(entry.url)?.pathSegments.lastOrNull ?? entry.url);
+        progress = progress.copyWith(currentName: label);
+        state = state.copyWith(syncProgress: progress);
         try {
-          await installFromUrl(entry.url, subscriptionId: subId);
+          await installFromUrl(
+            entry.url,
+            subscriptionId: subId,
+            manageBusy: false,
+            isCancelled: cancelled,
+          );
+          if (cancelled()) break;
           ok++;
-        } catch (_) {
+        } catch (e) {
+          if (cancelled()) break;
           fail++;
+          failures.add((name: label, error: '$e'));
         }
+        progress = progress.copyWith(
+          completed: i + 1,
+          succeeded: ok,
+          failed: fail,
+          failures: List.unmodifiable(failures),
+        );
+        state = state.copyWith(syncProgress: progress);
+      }
+      if (cancelled()) {
+        return (succeeded: ok, failed: fail);
       }
       _reload();
+      progress = progress.copyWith(
+        finished: true,
+        currentName: '',
+      );
+      state = state.copyWith(busy: false, syncProgress: progress);
       return (succeeded: ok, failed: fail);
+    } catch (e) {
+      if (!cancelled()) {
+        state = state.copyWith(
+          busy: false,
+          syncProgress: progress.copyWith(
+            finished: true,
+            currentName: '',
+            fatalError: '$e',
+          ),
+        );
+      }
+      rethrow;
     } finally {
-      state = state.copyWith(busy: false);
+      if (_activeSyncSubId == subId && runSeq == _syncRunSeq) {
+        _activeSyncSubId = null;
+      }
     }
   }
 
   void deleteSubscription(String subId) {
+    _cancelledSyncIds.add(subId);
+    if (_activeSyncSubId == subId) {
+      _activeSyncSubId = null;
+      _syncRunSeq++;
+    }
     for (final p in state.plugins.where((e) => e.subscriptionId == subId)) {
       _manager.invalidatePluginCaches(p.id);
     }
     _storage.deleteSubscriptionAndPlugins(subId);
-    _reload();
+    state = state.copyWith(
+      plugins: _storage.loadPlugins(),
+      subscriptions: _storage.loadSubscriptions(),
+      busy: _activeSyncSubId != null ? state.busy : false,
+      clearSyncProgress: _activeSyncSubId == null,
+    );
   }
 
   void setEnabled(String pluginId, bool enabled) {
@@ -1221,6 +1391,22 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
               : '无法解析音源播放地址（${track.title}）',
         );
         return;
+      }
+
+      if (!fromDiskCache && shouldProbeForDrm(source)) {
+        final isDrm = await probeRemoteSourceHasUnsupportedDrm(source);
+        if (token != _playToken) return;
+        if (isDrm) {
+          _prefetchPool.remove(poolKey);
+          _switching = false;
+          state = state.copyWith(
+            isPlaying: false,
+            isBuffering: false,
+            lyricsLoading: false,
+            errorMessage: '《${track.title}》受平台 DRM 加密保护，暂不支持播放',
+          );
+          return;
+        }
       }
 
       if (!fromDiskCache) {

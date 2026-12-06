@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:prismaura_core/prismaura_core.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../theme/aurora_themes.dart';
@@ -111,10 +112,16 @@ class PrismFrostLayer extends StatelessWidget {
 
 /// Custom frameless desktop title bar (draggable + crisp native-feel window buttons).
 class PrismWindowTitleBar extends StatefulWidget {
-  const PrismWindowTitleBar({super.key, this.leading, this.trailing});
+  const PrismWindowTitleBar({
+    super.key,
+    this.leading,
+    this.trailing,
+    this.reserveMacTrafficLights = true,
+  });
 
   final Widget? leading;
   final Widget? trailing;
+  final bool reserveMacTrafficLights;
 
   @override
   State<PrismWindowTitleBar> createState() => _PrismWindowTitleBarState();
@@ -141,7 +148,9 @@ class _PrismWindowTitleBarState extends State<PrismWindowTitleBar> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          if (Platform.isMacOS && widget.leading != null)
+          if (Platform.isMacOS &&
+              widget.reserveMacTrafficLights &&
+              widget.leading != null)
             const SizedBox(width: 72),
           if (widget.leading != null) widget.leading!,
           Expanded(
@@ -582,20 +591,7 @@ class _PillTabItemState extends State<_PillTabItem> {
 }
 
 /// Maps raw plugin platform codes to concise, consistent Chinese display labels.
-String friendlySourceLabel(String raw) {
-  return switch (raw.trim().toLowerCase()) {
-    'qq' || 'qqmusic' || 'tx' => 'QQ',
-    'netease' || 'wy' || 'cloudmusic' => '网易云',
-    'kugou' || 'kg' => '酷狗',
-    'kuwo' || 'kw' => '酷我',
-    'migu' || 'mg' => '咪咕',
-    'qishui' => '汽水',
-    'bilibili' || 'bili' => 'B站',
-    'ximalaya' => '喜马拉雅',
-    'qianqian' => '千千',
-    _ => raw,
-  };
-}
+String friendlySourceLabel(String raw) => PluginMeta.friendlySourceLabel(raw);
 
 /// Airy borderless tag/source pill (Apple Music / macOS Sonoma style):
 /// - Selected: soft brand-tinted fill + rich accent text (no heavy black block)
@@ -1707,5 +1703,212 @@ class PrismMenuButton<T> extends StatelessWidget {
       trigger = Tooltip(message: tooltip!, child: trigger);
     }
     return trigger;
+  }
+}
+
+
+/// Scales gracefully from 1..6 plugins (direct pill tabs) to 55+ plugins
+/// (pinned top N + active source + searchable "全部 (N) ▾" picker dialog).
+class PrismSourceSwitcher extends StatelessWidget {
+  const PrismSourceSwitcher({
+    super.key,
+    required this.labels,
+    required this.selectedIndex,
+    required this.onChanged,
+    this.maxVisible = 5,
+  });
+
+  final List<String> labels;
+  final int selectedIndex;
+  final ValueChanged<int> onChanged;
+  final int maxVisible;
+
+  Future<void> _openPicker(BuildContext context) async {
+    final chosen = await showDialog<int>(
+      context: context,
+      builder: (ctx) => _PrismSourcePickerDialog(
+        labels: labels,
+        selectedIndex: selectedIndex,
+      ),
+    );
+    if (chosen != null && chosen != selectedIndex) {
+      onChanged(chosen);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (labels.isEmpty) return const SizedBox.shrink();
+    final safeSelected = selectedIndex.clamp(0, labels.length - 1);
+    if (labels.length <= maxVisible + 1) {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: PrismPillTabs(
+          tabs: labels,
+          selectedIndex: safeSelected,
+          onChanged: onChanged,
+        ),
+      );
+    }
+
+    final visibleIndices = <int>[
+      for (var i = 0; i < maxVisible; i++) i,
+      if (safeSelected >= maxVisible) safeSelected,
+    ];
+    final localSelected = visibleIndices.indexOf(safeSelected);
+    final p = PrismPalette.of(context);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: PrismPillTabs(
+              tabs: [for (final idx in visibleIndices) labels[idx]],
+              selectedIndex: localSelected.clamp(0, visibleIndices.length - 1),
+              onChanged: (localIdx) => onChanged(visibleIndices[localIdx]),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: () => _openPicker(context),
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 11),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '全部 (${labels.length})',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: p.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 16,
+                    color: p.textMuted,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PrismSourcePickerDialog extends StatefulWidget {
+  const _PrismSourcePickerDialog({
+    required this.labels,
+    required this.selectedIndex,
+  });
+
+  final List<String> labels;
+  final int selectedIndex;
+
+  @override
+  State<_PrismSourcePickerDialog> createState() =>
+      _PrismSourcePickerDialogState();
+}
+
+class _PrismSourcePickerDialogState extends State<_PrismSourcePickerDialog> {
+  final _ctrl = TextEditingController();
+  String _filter = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.addListener(() {
+      final next = _ctrl.text.trim().toLowerCase();
+      if (next != _filter) setState(() => _filter = next);
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final matched = <int>[
+      for (var i = 0; i < widget.labels.length; i++)
+        if (_filter.isEmpty || widget.labels[i].toLowerCase().contains(_filter))
+          i,
+    ];
+    return AlertDialog(
+      title: Row(
+        children: [
+          Text(
+            '选择音源 (${widget.labels.length})',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: p.textPrimary,
+            ),
+          ),
+          const Spacer(),
+          IconButton(
+            icon: Icon(Icons.close_rounded, size: 18, color: p.textMuted),
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 520,
+        height: 380,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            PrismTextField(
+              controller: _ctrl,
+              prefixIcon: Icons.search_rounded,
+              hintText: '输入关键词快速筛选音源…',
+              onClear: _filter.isEmpty ? null : () => _ctrl.clear(),
+            ),
+            const SizedBox(height: 14),
+            Expanded(
+              child: matched.isEmpty
+                  ? Center(
+                      child: Text(
+                        '未找到匹配的音源',
+                        style: TextStyle(color: p.textMuted),
+                      ),
+                    )
+                  : SingleChildScrollView(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final idx in matched)
+                            PrismTagPill(
+                              label: widget.labels[idx],
+                              selected: idx == widget.selectedIndex,
+                              onTap: () => Navigator.of(context).pop(idx),
+                            ),
+                        ],
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

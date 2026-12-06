@@ -149,6 +149,240 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  Future<void> _refreshSubscription(PluginSubscription sub) async {
+    try {
+      final res = await ref
+          .read(pluginsProvider.notifier)
+          .addOrRefreshSubscription(sub.name, sub.url, existingId: sub.id);
+      if (!mounted) return;
+      final suffix = res.failed > 0 ? '（点顶部进度可看详情）' : '';
+      showPrismNotice(
+        context,
+        '订阅「${sub.name}」同步完成：成功 ${res.succeeded}，失败 ${res.failed}$suffix',
+      );
+    } catch (e) {
+      if (mounted) {
+        showPrismNotice(context, '订阅「${sub.name}」同步失败：${prismErrorText(e)}');
+      }
+    }
+  }
+
+  void _openSyncProgressDialog() {
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭',
+      barrierColor: const Color(0x66000000),
+      pageBuilder: (ctx, _, __) => Consumer(
+        builder: (ctx, dialogRef, _) {
+          final p = PrismPalette.of(ctx);
+          final state = dialogRef.watch(pluginsProvider);
+          final prog = state.syncProgress;
+          final pct = prog == null
+              ? 0.0
+              : (prog.finished ? 1.0 : (prog.fraction ?? 0.25));
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 400, maxHeight: 520),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: p.dialogBg,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          prog != null ? '同步进度 · ${prog.title}' : '插件同步进度',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        if (prog == null)
+                          Text(
+                            state.busy ? '正在安装或解析插件，请稍候…' : '当前没有进行中的同步任务',
+                            style: TextStyle(fontSize: 13.5, color: p.textSecondary),
+                          )
+                        else ...[
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  prog.fatalError != null
+                                      ? '同步失败'
+                                      : prog.finished
+                                          ? '同步已完成'
+                                          : (prog.currentName.isNotEmpty
+                                              ? '正在同步：${prog.currentName}'
+                                              : '正在准备…'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: p.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              if (prog.total > 0)
+                                Text(
+                                  '${prog.completed}/${prog.total}',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: p.textMuted,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 6,
+                              color: p.border,
+                              alignment: Alignment.centerLeft,
+                              child: FractionallySizedBox(
+                                widthFactor: pct.clamp(0.0, 1.0),
+                                child: Container(
+                                  color: prog.fatalError != null
+                                      ? const Color(0xFFEF4444)
+                                      : p.accent,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '成功 ${prog.succeeded} 个 · 失败 ${prog.failed} 个',
+                            style: TextStyle(fontSize: 12.5, color: p.textSecondary),
+                          ),
+                          if (prog.fatalError != null) ...[
+                            const SizedBox(height: 10),
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: const Color(0x18EF4444),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                prismErrorText(prog.fatalError),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xFFEF4444),
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (prog.failures.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              '失败详情 (${prog.failures.length})',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Flexible(
+                              child: ListView.separated(
+                                padding: EdgeInsets.zero,
+                                shrinkWrap: true,
+                                itemCount: prog.failures.length,
+                                separatorBuilder: (_, __) => Container(
+                                  height: 0.5,
+                                  margin: const EdgeInsets.symmetric(vertical: 6),
+                                  color: p.border,
+                                ),
+                                itemBuilder: (_, idx) {
+                                  final f = prog.failures[idx];
+                                  return Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        f.name,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        prismErrorText(f.error),
+                                        maxLines: 3,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ],
+                        const SizedBox(height: 14),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            if (state.busy) ...[
+                              PrismButton(
+                                label: '停止同步',
+                                compact: true,
+                                onPressed: () {
+                                  dialogRef
+                                      .read(pluginsProvider.notifier)
+                                      .cancelActiveSubscriptionSync();
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            if (prog != null && prog.finished) ...[
+                              PrismButton(
+                                label: '清除记录',
+                                compact: true,
+                                onPressed: () {
+                                  dialogRef
+                                      .read(pluginsProvider.notifier)
+                                      .clearSyncProgress();
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            PrismButton(
+                              label: '关闭',
+                              primary: true,
+                              compact: true,
+                              onPressed: () => Navigator.pop(ctx),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _exportBackup() async {
     final json = ref.read(libraryProvider.notifier).exportBackupJson();
     final savePath = await FilePicker.platform.saveFile(
@@ -350,10 +584,71 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       letterSpacing: -0.5,
                       color: p.textPrimary)),
               const Spacer(),
-              if (pluginsState.busy)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: CupertinoActivityIndicator(color: p.accent),
+              if (pluginsState.busy || pluginsState.syncProgress != null)
+                Builder(
+                  builder: (context) {
+                    final prog = pluginsState.syncProgress;
+                    final hasErr = prog != null &&
+                        (prog.failed > 0 || prog.fatalError != null);
+                    final label = pluginsState.busy
+                        ? (prog != null && prog.total > 0
+                            ? '同步 ${prog.completed}/${prog.total}'
+                            : '同步中…')
+                        : (hasErr
+                            ? '失败 ${prog.failed > 0 ? prog.failed : 1} 项'
+                            : '同步完成');
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _openSyncProgressDialog,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: hasErr ? const Color(0x18EF4444) : p.surface,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: hasErr
+                                ? const Color(0x55EF4444)
+                                : p.border,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (pluginsState.busy) ...[
+                              CupertinoActivityIndicator(
+                                radius: 7,
+                                color: p.accent,
+                              ),
+                              const SizedBox(width: 6),
+                            ] else ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: hasErr
+                                      ? const Color(0xFFEF4444)
+                                      : const Color(0xFF22C55E),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: hasErr
+                                    ? const Color(0xFFEF4444)
+                                    : p.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
                 ),
             ],
           ),
@@ -1011,7 +1306,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 children: [
                                   Flexible(
                                     child: Text(
-                                      plugin.platform,
+                                      friendlySourceLabel(plugin.platform),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -1129,11 +1424,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
               PrismIconButton(
                 icon: CupertinoIcons.refresh,
-                onPressed: () => ref.read(pluginsProvider.notifier).addOrRefreshSubscription(
-                      sub.name,
-                      sub.url,
-                      existingId: sub.id,
-                    ),
+                onPressed: () => _refreshSubscription(sub),
               ),
               PrismIconButton(
                 icon: CupertinoIcons.trash,

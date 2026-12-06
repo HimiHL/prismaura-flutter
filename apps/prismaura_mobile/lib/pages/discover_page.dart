@@ -424,19 +424,14 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
                 ],
               ),
               const SizedBox(height: 6),
-              PrismTabs(
-                tabs: [for (final pl in candidates) friendlySourceLabel(pl.platform)],
+              PrismSourceSwitcher(
+                labels: [for (final pl in candidates) friendlySourceLabel(pl.platform)],
                 selectedIndex: sourceIndex,
                 onChanged: (i) {
                   if (_pageCtrl.hasClients) {
-                    _pageCtrl.animateToPage(
-                      i,
-                      duration: const Duration(milliseconds: 260),
-                      curve: Curves.easeOutCubic,
-                    );
-                  } else {
-                    _loadForPlugin(candidates[i]);
+                    _pageCtrl.jumpToPage(i);
                   }
+                  _loadForPlugin(candidates[i]);
                 },
               ),
             ],

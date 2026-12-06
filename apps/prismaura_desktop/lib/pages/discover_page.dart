@@ -425,31 +425,24 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
         entry.isEndByTag[_tagKey(selectedTag)] == false;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 20, 28, 32),
+      padding: const EdgeInsets.fromLTRB(28, 8, 28, 32),
       children: [
+        // Dedicated full-width source switcher row + refresh button
         Row(
           children: [
-            Text('发现音乐',
-                style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: p.textPrimary)),
-            const SizedBox(width: 24),
             Expanded(
               child: Align(
-                alignment: Alignment.centerRight,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: PrismPillTabs(
-                    tabs: [
-                      for (final pl in candidates)
-                        friendlySourceLabel(pl.platform),
-                    ],
-                    selectedIndex: candidates
-                        .indexWhere((pl) => pl.id == active.id)
-                        .clamp(0, candidates.length - 1),
-                    onChanged: (i) => _loadForPlugin(candidates[i]),
-                  ),
+                alignment: Alignment.centerLeft,
+                child: PrismSourceSwitcher(
+                  labels: [
+                    for (final pl in candidates)
+                      friendlySourceLabel(pl.platform),
+                  ],
+                  selectedIndex: candidates
+                      .indexWhere((pl) => pl.id == active.id)
+                      .clamp(0, candidates.length - 1),
+                  maxVisible: 7,
+                  onChanged: (i) => _loadForPlugin(candidates[i]),
                 ),
               ),
             ),

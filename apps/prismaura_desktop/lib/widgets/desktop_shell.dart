@@ -317,16 +317,32 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                     ),
                   ),
                   // Right side: on Windows/Linux show window controls bar; on macOS
-                  // traffic lights live in the left sidebar so only keep a slim drag strip.
+                  // traffic lights live in the left sidebar so only keep a slim drag strip
+                  // (except Discover page, which places its title in the top bar).
                   Expanded(
                     child: Column(
                       children: [
-                        if (Platform.isMacOS)
+                        if (Platform.isMacOS && _navIndex != 0)
                           const DragToMoveArea(
                             child: SizedBox(height: 10, width: double.infinity),
                           )
                         else
-                          const PrismWindowTitleBar(),
+                          PrismWindowTitleBar(
+                            reserveMacTrafficLights: false,
+                            leading: _navIndex == 0
+                                ? Padding(
+                                    padding: const EdgeInsets.only(left: 28),
+                                    child: Text(
+                                      '发现音乐',
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w700,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  )
+                                : null,
+                          ),
                         Expanded(
                           child: Stack(
                             children: [

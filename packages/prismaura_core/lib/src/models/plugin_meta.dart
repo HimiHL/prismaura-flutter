@@ -214,6 +214,62 @@ class PluginMeta {
     return null;
   }
 
+  /// Maps raw plugin platform IDs / English codes to concise, consistent Chinese labels.
+  static String friendlySourceLabel(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return clean;
+    final key = clean.toLowerCase().replaceAll(RegExp(r'[-_\s]+'), '');
+    return switch (key) {
+      'qq' || 'qqmusic' || 'tx' || 'qq音乐' => 'QQ',
+      'netease' || 'wy' || 'cloudmusic' || 'neteasemusic' || '网易云音乐' => '网易云',
+      'neteaseradio' || '网易云电台' => '网易云电台',
+      'kugou' || 'kg' || 'kugoumusic' || '酷狗音乐' => '酷狗',
+      'kuwo' || 'kw' || 'kuwomusic' || '酷我音乐' => '酷我',
+      'migu' || 'mg' || 'migumusic' || '咪咕音乐' => '咪咕',
+      'qishui' || 'qishuimusic' || 'luna' || '汽水音乐' => '汽水',
+      'bilibili' || 'bili' || '哔哩哔哩' => 'B站',
+      'ximalaya' || 'xmly' => '喜马拉雅',
+      'qianqian' || 'qianqianmusic' || '千千音乐' => '千千',
+      'missevan' || 'maoerfm' || 'maoer' => '猫耳FM',
+      'qingting' || 'qingtingfm' => '蜻蜓FM',
+      'lizhi' || 'lizhifm' => '荔枝FM',
+      'lrts' => '懒人听书',
+      'bokantingshu' || 'bokan' => '博看听书',
+      'fanqie' => '番茄畅听',
+      'fanqieaudio' => '番茄畅听·有声书',
+      '1ting' || 'oneting' => '一听音乐',
+      'streetvoice' => '街声',
+      'hwmusic' || 'huawei' => '华为音乐',
+      'kuaiyin' => '快音',
+      'djduoduo' => 'DJ多多',
+      'huolongdj' => '火龙DJ',
+      'djcsj' => 'DJ串烧集',
+      'djshow' => 'DJ秀',
+      'ddddj' => '清风DJ',
+      'pgdjz' => '皮狗DJ',
+      'bibdj' => '宝贝DJ',
+      'djyyy' => 'DJ耶耶耶',
+      'hy57' => '黑色音频',
+      'htqyy' => '好听轻音乐',
+      '54dj' => '我是DJ',
+      'dianyinge' => '电音阁',
+      'bobidj' => '波比DJ',
+      'djmei' => '魅力DJ',
+      'djyule' => 'DJ娱乐',
+      'xxedm' => '小熊电音',
+      'xiangshengpingshu' => '相声评书',
+      'cctv' => 'CCTV听音',
+      'agg' => '聚合',
+      'joox' => 'JOOX音乐',
+      'applemusic' => 'Apple Music',
+      'kuaishou' => '快手',
+      'yinyuetai' => '音悦台',
+      'geciwang' => '歌词网',
+      'geciqianxun' => '歌词千寻',
+      _ => clean,
+    };
+  }
+
   bool supportsLxPlatform(String platform) {
     if (!isLxSource) return false;
     final key = normalizeLxPlatformKey(platform);

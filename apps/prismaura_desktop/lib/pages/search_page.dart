@@ -25,12 +25,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   int _typeIndex = 0;
   String? _activePluginId;
+  String _searchedQuery = '';
+  int _searchGen = 0;
   List<HotSearchItem> _hotItems = [];
   final Map<String, List<dynamic>> _results = {};
   final Map<String, int> _nextPages = {};
   final Map<String, bool> _isEnds = {};
   final Map<String, String> _errors = {};
-  bool _searching = false;
+  final Set<String> _searchingIds = {};
 
   String get _searchType => _types[_typeIndex];
 
@@ -107,62 +109,99 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         .where((p) => p.meta.supportsSearchType(_searchType))
         .toList();
 
+    final gen = ++_searchGen;
+    final target = plugins.where((p) => p.id == _activePluginId).firstOrNull ??
+        plugins.firstOrNull;
+
     setState(() {
-      _searching = true;
+      _searchedQuery = clean;
       _results.clear();
       _nextPages.clear();
       _isEnds.clear();
       _errors.clear();
-      if (plugins.isNotEmpty &&
-          !plugins.any((p) => p.id == _activePluginId)) {
-        _activePluginId = plugins.first.id;
-      }
+      _searchingIds.clear();
+      _activePluginId = target?.id;
     });
 
-    final manager = ref.read(pluginManagerProvider);
-    await Future.wait(plugins.map((p) async {
-      try {
-        final res = await manager.search(
-          p,
-          query: clean,
-          type: _searchType,
-          page: 1,
-        );
-        if (!mounted) return;
-        setState(() {
-          _results[p.id] = List.of(res.data);
-          _isEnds[p.id] = res.isEnd;
-          if (res.nextPage != null) _nextPages[p.id] = res.nextPage!;
-        });
-      } catch (e) {
-        if (!mounted) return;
-        setState(() => _errors[p.id] = '$e');
-      }
-    }));
-
-    if (mounted) setState(() => _searching = false);
+    if (target != null) {
+      await _searchPlugin(target, clean, gen);
+    }
   }
 
-  Future<void> _loadMore(InstalledPlugin plugin) async {
-    final nextPage = _nextPages[plugin.id] ?? 2;
-    setState(() => _searching = true);
+  Future<void> _searchPlugin(
+    InstalledPlugin plugin,
+    String query,
+    int gen,
+  ) async {
+    if (query.isEmpty || gen != _searchGen) return;
+    if (_searchingIds.contains(plugin.id)) return;
+    setState(() {
+      _errors.remove(plugin.id);
+      _searchingIds.add(plugin.id);
+    });
     try {
       final res = await ref.read(pluginManagerProvider).search(
             plugin,
-            query: _controller.text.trim(),
+            query: query,
+            type: _searchType,
+            page: 1,
+          );
+      if (!mounted || gen != _searchGen) return;
+      setState(() {
+        _results[plugin.id] = List.of(res.data);
+        _isEnds[plugin.id] = res.isEnd;
+        if (res.nextPage != null) {
+          _nextPages[plugin.id] = res.nextPage!;
+        } else {
+          _nextPages.remove(plugin.id);
+        }
+      });
+    } catch (e) {
+      if (!mounted || gen != _searchGen) return;
+      setState(() => _errors[plugin.id] = '$e');
+    } finally {
+      if (mounted && gen == _searchGen) {
+        setState(() => _searchingIds.remove(plugin.id));
+      }
+    }
+  }
+
+  void _selectSourcePlugin(InstalledPlugin plugin) {
+    setState(() => _activePluginId = plugin.id);
+    if (_searchedQuery.isNotEmpty &&
+        !_results.containsKey(plugin.id) &&
+        !_errors.containsKey(plugin.id) &&
+        !_searchingIds.contains(plugin.id)) {
+      _searchPlugin(plugin, _searchedQuery, _searchGen);
+    }
+  }
+
+  Future<void> _loadMore(InstalledPlugin plugin) async {
+    if (_searchingIds.contains(plugin.id)) return;
+    final gen = _searchGen;
+    final query = _searchedQuery.isNotEmpty ? _searchedQuery : _controller.text.trim();
+    if (query.isEmpty) return;
+    final nextPage = _nextPages[plugin.id] ?? 2;
+    setState(() => _searchingIds.add(plugin.id));
+    try {
+      final res = await ref.read(pluginManagerProvider).search(
+            plugin,
+            query: query,
             type: _searchType,
             page: nextPage,
           );
-      if (!mounted) return;
+      if (!mounted || gen != _searchGen) return;
       setState(() {
         _results.putIfAbsent(plugin.id, () => []).addAll(res.data);
         _isEnds[plugin.id] = res.isEnd;
         if (res.nextPage != null) _nextPages[plugin.id] = res.nextPage!;
       });
     } catch (e) {
-      if (mounted) setState(() => _errors[plugin.id] = '$e');
+      if (mounted && gen == _searchGen) setState(() => _errors[plugin.id] = '$e');
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && gen == _searchGen) {
+        setState(() => _searchingIds.remove(plugin.id));
+      }
     }
   }
 
@@ -193,11 +232,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                   prefixIcon: Icons.search_rounded,
                   hintText: '搜索歌曲、歌手、专辑、歌单…',
                   onSubmitted: _runSearch,
-                  onClear: _controller.text.isEmpty
+                  onClear: _controller.text.isEmpty && _searchedQuery.isEmpty
                       ? null
                       : () {
                           _controller.clear();
-                          setState(() => _results.clear());
+                          setState(() {
+                            _searchGen++;
+                            _searchedQuery = '';
+                            _results.clear();
+                            _errors.clear();
+                            _searchingIds.clear();
+                          });
                         },
                 ),
               ),
@@ -224,24 +269,22 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                   }
                 },
               ),
-              if (plugins.isNotEmpty && _results.isNotEmpty) ...[
+              if (plugins.isNotEmpty && _searchedQuery.isNotEmpty) ...[
                 const SizedBox(width: 16),
                 Expanded(
                   child: Align(
                     alignment: Alignment.centerRight,
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: PrismPillTabs(
-                        tabs: [
-                          for (final pl in plugins)
-                            '${friendlySourceLabel(pl.platform)} (${_results[pl.id]?.length ?? 0})',
-                        ],
-                        selectedIndex: plugins
-                            .indexWhere((pl) => pl.id == activePlugin?.id)
-                            .clamp(0, plugins.length - 1),
-                        onChanged: (i) =>
-                            setState(() => _activePluginId = plugins[i].id),
-                      ),
+                    child: PrismSourceSwitcher(
+                      labels: [
+                        for (final pl in plugins)
+                          _results.containsKey(pl.id)
+                              ? '${friendlySourceLabel(pl.platform)} (${_results[pl.id]!.length})'
+                              : friendlySourceLabel(pl.platform),
+                      ],
+                      selectedIndex: plugins
+                          .indexWhere((pl) => pl.id == activePlugin?.id)
+                          .clamp(0, plugins.length - 1),
+                      onChanged: (i) => _selectSourcePlugin(plugins[i]),
                     ),
                   ),
                 ),
@@ -250,7 +293,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           ),
           const SizedBox(height: 16),
           Expanded(
-            child: _results.isEmpty && !_searching
+            child: _searchedQuery.isEmpty
                 ? _buildSuggestions(history, p)
                 : _buildResults(activePlugin, p),
           ),
@@ -319,8 +362,15 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   }
 
   Widget _buildResults(InstalledPlugin? plugin, PrismPalette p) {
-    if (_searching &&
-        (plugin == null || (_results[plugin.id]?.isEmpty ?? true))) {
+    if (plugin == null) {
+      return Center(
+        child: Text('暂无支持该搜索类型的已启用音源',
+            style: TextStyle(color: p.textSecondary)),
+      );
+    }
+    final isLoading = _searchingIds.contains(plugin.id);
+    final items = _results[plugin.id] ?? const [];
+    if (isLoading && items.isEmpty) {
       return _searchType == 'music'
           ? const PrismTrackListSkeleton(count: 10)
           : PrismMediaGridSkeleton(
@@ -328,16 +378,23 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               circular: _searchType == 'artist',
             );
     }
-    if (plugin == null) {
-      return Center(
-        child: Text('暂无支持该搜索类型的已启用音源',
-            style: TextStyle(color: p.textSecondary)),
-      );
-    }
     final err = _errors[plugin.id];
-    final items = _results[plugin.id] ?? const [];
     if (err != null && items.isEmpty) {
-      return Center(child: Text('搜索失败：$err'));
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('搜索失败：$err', style: TextStyle(color: p.textSecondary)),
+            const SizedBox(height: 12),
+            PrismButton(
+              label: '重试',
+              primary: true,
+              compact: true,
+              onPressed: () => _searchPlugin(plugin, _searchedQuery, _searchGen),
+            ),
+          ],
+        ),
+      );
     }
     if (items.isEmpty) {
       return Center(
@@ -354,8 +411,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               padding: const EdgeInsets.all(16),
               child: Center(
                 child: PrismButton(
-                  label: _searching ? '加载中…' : '加载更多',
-                  onPressed: _searching ? null : () => _loadMore(plugin),
+                  label: isLoading ? '加载中…' : '加载更多',
+                  onPressed: isLoading ? null : () => _loadMore(plugin),
                 ),
               ),
             );
