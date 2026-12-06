@@ -202,10 +202,21 @@ class DesktopTrayService with WindowListener {
   void onWindowClose() {
     if (_quitting) return;
     if (shouldCloseToTray()) {
-      unawaited(windowManager.hide());
+      unawaited(_hideToTray());
     } else {
       unawaited(quit());
     }
+  }
+
+  Future<void> _hideToTray() async {
+    if (Platform.isMacOS) {
+      try {
+        if (await windowManager.isFullScreen()) {
+          await windowManager.setFullScreen(false);
+        }
+      } catch (_) {}
+    }
+    await windowManager.hide();
   }
 
   Future<void> quit() async {
