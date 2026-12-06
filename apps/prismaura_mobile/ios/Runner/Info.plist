@@ -58,6 +58,18 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>orpheus</string>
+		<string>bilibili</string>
+		<string>mqqapi</string>
+		<string>mqq</string>
+		<string>weixin</string>
+		<string>wechat</string>
+		<string>qqmusic</string>
+	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将登录二维码保存到相册，以便在微信或 QQ 中快速识别登录。</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

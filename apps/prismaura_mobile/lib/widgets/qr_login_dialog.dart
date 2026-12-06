@@ -1,12 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../services/mobile_qr_launcher.dart';
 import '../state/app_providers.dart';
 import '../theme/aurora_themes.dart';
 import 'prism_ui.dart';
@@ -20,17 +19,24 @@ class QrLoginDialog extends ConsumerStatefulWidget {
   ConsumerState<QrLoginDialog> createState() => _QrLoginDialogState();
 }
 
-class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
+class _QrLoginDialogState extends ConsumerState<QrLoginDialog>
+    with WidgetsBindingObserver {
   String _selectedMethod = '';
   ScanSession? _session;
+  QrLoginAction? _action;
+  DateTime? _deadline;
   String _statusText = '正在获取登录二维码…';
   bool _loading = true;
+  bool _actionBusy = false;
+  bool _pollInFlight = false;
+  bool _terminal = false;
   bool _disposed = false;
   int _loopGeneration = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final methods = widget.plugin.meta.loginMethods;
     _selectedMethod = methods.isNotEmpty ? methods.first.key : '';
     _startSession();
@@ -40,15 +46,49 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
   void dispose() {
     _disposed = true;
     _loopGeneration++;
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // When returning from NetEase / QQ / Bilibili / WeChat, poll immediately
+    // instead of waiting for the next 2s timer tick.
+    if (state == AppLifecycleState.resumed &&
+        !_disposed &&
+        !_loading &&
+        !_terminal &&
+        _session != null) {
+      unawaited(_pollOnce(_loopGeneration));
+    }
+  }
+
+  Future<void> _resolveAction(ScanSession session, int gen) async {
+    final payload = await extractQrPayload(session);
+    if (_disposed || gen != _loopGeneration) return;
+    final resolved = resolveQrLoginAction(
+      platform: widget.plugin.platform,
+      method: _selectedMethod,
+      qrPayload: payload,
+    );
+    setState(() {
+      _action = resolved;
+      if (_statusText == (session.hint ?? '请使用对应 App 扫描二维码登录') ||
+          _statusText == '正在获取登录二维码…') {
+        _statusText = resolved.hint;
+      }
+    });
   }
 
   Future<void> _startSession() async {
     final gen = ++_loopGeneration;
     setState(() {
       _loading = true;
+      _terminal = false;
       _statusText = '正在获取登录二维码…';
       _session = null;
+      _action = null;
+      _deadline = null;
     });
     try {
       final manager = ref.read(pluginManagerProvider);
@@ -57,80 +97,139 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
         method: _selectedMethod,
       );
       if (_disposed || gen != _loopGeneration) return;
+      final deadline = session.expiresInSec != null
+          ? DateTime.now().add(Duration(seconds: session.expiresInSec!))
+          : null;
       setState(() {
         _session = session;
+        _deadline = deadline;
         _loading = false;
         _statusText = session.hint ?? '请使用对应 App 扫描二维码登录';
       });
-      unawaited(_pollLoop(session, gen));
+      unawaited(_resolveAction(session, gen));
+      unawaited(_pollLoop(gen));
     } catch (e) {
       if (_disposed || gen != _loopGeneration) return;
       setState(() {
         _loading = false;
+        _terminal = true;
         _statusText = '获取二维码失败：$e';
       });
     }
   }
 
-  Future<void> _pollLoop(ScanSession initial, int gen) async {
-    final manager = ref.read(pluginManagerProvider);
-    var current = initial;
-    final deadline = current.expiresInSec != null
-        ? DateTime.now().add(Duration(seconds: current.expiresInSec!))
-        : null;
-
-    while (!_disposed && gen == _loopGeneration) {
+  Future<void> _pollLoop(int gen) async {
+    while (!_disposed && gen == _loopGeneration && !_terminal) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      if (_disposed || gen != _loopGeneration) return;
-      if (deadline != null && DateTime.now().isAfter(deadline)) {
+      if (_disposed || gen != _loopGeneration || _terminal) return;
+      await _pollOnce(gen);
+    }
+  }
+
+  Future<void> _pollOnce(int gen) async {
+    if (_pollInFlight || _disposed || gen != _loopGeneration || _terminal) return;
+    final current = _session;
+    if (current == null) return;
+    if (_deadline != null && DateTime.now().isAfter(_deadline!)) {
+      _terminal = true;
+      if (mounted) {
         setState(() => _statusText = '二维码已过期，请点击刷新重试');
+      }
+      return;
+    }
+
+    _pollInFlight = true;
+    try {
+      final manager = ref.read(pluginManagerProvider);
+      final status = await manager.pollLoginStatus(
+        widget.plugin,
+        current.session,
+      );
+      if (_disposed || gen != _loopGeneration) return;
+
+      if (status.state == ScanPollState.confirmed) {
+        _terminal = true;
+        if (status.variables != null && status.variables!.isNotEmpty) {
+          ref
+              .read(pluginsProvider.notifier)
+              .updateUserVariables(widget.plugin.id, status.variables!);
+        } else {
+          ref.read(pluginsProvider.notifier).refreshAccountInfo(widget.plugin.id);
+        }
+        if (mounted) Navigator.of(context).pop(true);
         return;
       }
-      try {
-        final status = await manager.pollLoginStatus(
-          widget.plugin,
-          current.session,
+
+      if (status.state == ScanPollState.expired ||
+          status.state == ScanPollState.failed) {
+        _terminal = true;
+        setState(() => _statusText = status.message ?? '扫码失败或已过期，请刷新重试');
+        return;
+      }
+
+      if (status.session != null ||
+          status.qrText != null ||
+          status.qrImageBase64 != null) {
+        final next = ScanSession(
+          session: status.session ?? current.session,
+          qrText: status.qrText ?? current.qrText,
+          qrImageBase64: status.qrImageBase64 ?? current.qrImageBase64,
+          expiresInSec: status.expiresInSec ?? current.expiresInSec,
+          hint: current.hint,
         );
-        if (_disposed || gen != _loopGeneration) return;
-
-        if (status.state == ScanPollState.confirmed) {
-          if (status.variables != null && status.variables!.isNotEmpty) {
-            ref
-                .read(pluginsProvider.notifier)
-                .updateUserVariables(widget.plugin.id, status.variables!);
-          } else {
-            ref.read(pluginsProvider.notifier).refreshAccountInfo(widget.plugin.id);
+        final qrChanged = next.qrText != current.qrText ||
+            next.qrImageBase64 != current.qrImageBase64;
+        setState(() {
+          _session = next;
+          if (status.expiresInSec != null) {
+            _deadline = DateTime.now().add(Duration(seconds: status.expiresInSec!));
           }
-          if (mounted) Navigator.of(context).pop(true);
-          return;
+        });
+        if (qrChanged) {
+          unawaited(_resolveAction(next, gen));
         }
-
-        if (status.state == ScanPollState.expired ||
-            status.state == ScanPollState.failed) {
-          setState(() => _statusText = status.message ?? '扫码失败或已过期，请刷新重试');
-          return;
-        }
-
-        if (status.session != null ||
-            status.qrText != null ||
-            status.qrImageBase64 != null) {
-          current = ScanSession(
-            session: status.session ?? current.session,
-            qrText: status.qrText ?? current.qrText,
-            qrImageBase64: status.qrImageBase64 ?? current.qrImageBase64,
-            expiresInSec: status.expiresInSec ?? current.expiresInSec,
-            hint: current.hint,
-          );
-          setState(() => _session = current);
-        }
-        if (status.message != null && status.message!.trim().isNotEmpty) {
-          setState(() => _statusText = status.message!);
-        }
-      } catch (e) {
-        if (_disposed || gen != _loopGeneration) return;
-        setState(() => _statusText = '轮询异常：$e');
-        return;
       }
+      if (status.message != null && status.message!.trim().isNotEmpty) {
+        setState(() => _statusText = status.message!);
+      }
+    } catch (e) {
+      if (_disposed || gen != _loopGeneration) return;
+      _terminal = true;
+      setState(() => _statusText = '轮询异常：$e');
+    } finally {
+      _pollInFlight = false;
+    }
+  }
+
+  Future<void> _runPrimaryAction() async {
+    final session = _session;
+    final action = _action;
+    if (session == null || action == null || _actionBusy) return;
+    setState(() => _actionBusy = true);
+    try {
+      final result = await executeQrLoginAction(action, session);
+      if (!mounted || _disposed) return;
+      setState(() => _statusText = result.message);
+    } finally {
+      if (mounted && !_disposed) setState(() => _actionBusy = false);
+    }
+  }
+
+  Future<void> _saveOnly() async {
+    final session = _session;
+    if (session == null || _actionBusy) return;
+    setState(() => _actionBusy = true);
+    try {
+      final ok = await saveQrToGallery(session);
+      if (!mounted || _disposed) return;
+      setState(() {
+        _statusText = ok ? '高清二维码已保存到相册' : '保存相册失败，请检查相册权限';
+      });
+    } catch (_) {
+      if (!mounted || _disposed) return;
+      setState(() => _statusText = '保存相册失败，请检查相册权限');
+    } finally {
+      if (mounted && !_disposed) setState(() => _actionBusy = false);
     }
   }
 
@@ -138,26 +237,33 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
   Widget build(BuildContext context) {
     final p = PrismPalette.of(context);
     final methods = widget.plugin.meta.loginMethods;
+    final action = _action;
+    final primaryIcon = switch (action?.kind) {
+      QrLoginActionKind.directLaunch => CupertinoIcons.arrow_up_right_square,
+      QrLoginActionKind.saveAndOpenScanner => CupertinoIcons.qrcode_viewfinder,
+      QrLoginActionKind.saveOnly || null => CupertinoIcons.arrow_down_to_line,
+    };
+
     return Center(
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 28),
+        padding: const EdgeInsets.symmetric(horizontal: 24),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 380),
           child: DecoratedBox(
             decoration: BoxDecoration(
               color: p.dialogBg,
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(18),
               border: Border.all(color: p.border),
             ),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    '${widget.plugin.platform} 扫码登录',
+                    '${widget.plugin.platform} 账号登录',
                     style: TextStyle(
-                      fontSize: 16,
+                      fontSize: 16.5,
                       fontWeight: FontWeight.w700,
                       color: p.textPrimary,
                     ),
@@ -179,11 +285,11 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                   ],
                   Container(
-                    width: 220,
-                    height: 220,
+                    width: 204,
+                    height: 204,
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: const Color(0xFFFFFFFF),
@@ -193,20 +299,46 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                         ? CupertinoActivityIndicator(color: p.accent)
                         : _buildQrWidget(),
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 12),
                   Text(
                     _statusText,
                     textAlign: TextAlign.center,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 13, color: p.textSecondary),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.4,
+                      color: p.textSecondary,
+                    ),
                   ),
-                  const SizedBox(height: 12),
+                  if (!_loading && _session != null && action != null) ...[
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: PrismButton(
+                        icon: _actionBusy ? null : primaryIcon,
+                        label: _actionBusy ? '正在处理…' : action.buttonLabel,
+                        primary: true,
+                        onPressed: _actionBusy ? null : _runPrimaryAction,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
+                      if (!_loading &&
+                          _session != null &&
+                          action?.kind != QrLoginActionKind.saveOnly) ...[
+                        PrismButton(
+                          label: '保存原图',
+                          compact: true,
+                          onPressed: _actionBusy ? null : _saveOnly,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       PrismButton(
-                        label: '刷新二维码',
+                        label: '刷新',
                         compact: true,
                         onPressed: _startSession,
                       ),
@@ -214,7 +346,6 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                       PrismButton(
                         label: '关闭',
                         compact: true,
-                        primary: true,
                         onPressed: () => Navigator.of(context).pop(false),
                       ),
                     ],
@@ -234,13 +365,11 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
       return const Icon(CupertinoIcons.qrcode, size: 72, color: Color(0xFF8E8E93));
     }
     if (s.qrText != null && s.qrText!.isNotEmpty) {
-      return QrImageView(data: s.qrText!, size: 200);
+      return QrImageView(data: s.qrText!, size: 186);
     }
-    if (s.qrImageBase64 != null && s.qrImageBase64!.isNotEmpty) {
-      try {
-        final bytes = Uint8List.fromList(base64Decode(s.qrImageBase64!));
-        return Image.memory(bytes, width: 200, height: 200, fit: BoxFit.contain);
-      } catch (_) {}
+    final bytes = decodeBase64Image(s.qrImageBase64);
+    if (bytes != null) {
+      return Image.memory(bytes, width: 186, height: 186, fit: BoxFit.contain);
     }
     return const Text(
       '无可用二维码数据',
