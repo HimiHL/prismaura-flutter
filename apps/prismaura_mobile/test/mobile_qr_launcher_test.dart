@@ -39,15 +39,16 @@ void main() {
     expect(action.launchUris.first.toString(), 'bilibili://qrcode');
   });
 
-  test('NetEase login maps to saveAndOpenApp with orpheus:// (not web openurl)', () {
+  test('NetEase login maps to saveAndOpenScanner with orpheus://scan', () {
     final action = resolveQrLoginAction(
       platform: '网易云音乐',
       method: '',
       qrText: 'https://music.163.com/login?codekey=abc-123',
     );
-    expect(action.kind, QrLoginActionKind.saveAndOpenApp);
+    expect(action.kind, QrLoginActionKind.saveAndOpenScanner);
     expect(action.targetAppName, '网易云音乐');
-    expect(action.launchUris.first.toString(), 'orpheus://');
+    expect(action.launchUris.first.toString(), 'orpheus://scan');
+    expect(action.launchUris.map((u) => u.toString()), contains('orpheus://'));
   });
 
   test('Kugou / Kuwo / Qishui map to saveAndOpenApp with native schemes', () {

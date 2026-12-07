@@ -13,17 +13,74 @@ import 'package:prismaura_core/prismaura_core.dart';
 /// - Foreground Isolate: interactive browsing (`search`, `discover`, `describe`, `loginQr`)
 /// - Background Isolate: low-priority prefetching & lyrics
 class QuickJsPluginEngine implements JsEngine {
-  QuickJsPluginEngine({String? runtimeAssetScript})
-      : _preloadedRuntimeScript = runtimeAssetScript;
+  QuickJsPluginEngine({
+    String? runtimeAssetScript,
+    Map<String, dynamic>? initialCookies,
+    void Function(Map<String, dynamic> cookies)? onCookiesChanged,
+  })  : _preloadedRuntimeScript = runtimeAssetScript,
+        _onCookiesChanged = onCookiesChanged {
+    if (initialCookies != null) {
+      for (final entry in initialCookies.entries) {
+        if (entry.value is Map) {
+          _cookieSnapshot[entry.key] =
+              Map<String, dynamic>.from(entry.value as Map);
+        }
+      }
+    }
+    _playback = _WorkerHandle(
+      'PrismAuraJsPlayback',
+      getInitialCookies: _cloneCookieSnapshot,
+      onCookiesChanged: (pluginId, cookies) =>
+          _handleWorkerCookiesChanged(_playback, pluginId, cookies),
+    );
+    _foreground = _WorkerHandle(
+      'PrismAuraJsForeground',
+      getInitialCookies: _cloneCookieSnapshot,
+      onCookiesChanged: (pluginId, cookies) =>
+          _handleWorkerCookiesChanged(_foreground, pluginId, cookies),
+    );
+    _background = _WorkerHandle(
+      'PrismAuraJsBackground',
+      getInitialCookies: _cloneCookieSnapshot,
+      onCookiesChanged: (pluginId, cookies) =>
+          _handleWorkerCookiesChanged(_background, pluginId, cookies),
+    );
+  }
 
   static const String _runtimeAssetPath =
       'packages/prismaura_js_engine/assets/plugin-runtime.js';
 
   final String? _preloadedRuntimeScript;
+  final void Function(Map<String, dynamic> cookies)? _onCookiesChanged;
+  final Map<String, Map<String, dynamic>> _cookieSnapshot = {};
   String? _cachedRuntimeScript;
-  final _WorkerHandle _playback = _WorkerHandle('PrismAuraJsPlayback');
-  final _WorkerHandle _foreground = _WorkerHandle('PrismAuraJsForeground');
-  final _WorkerHandle _background = _WorkerHandle('PrismAuraJsBackground');
+  late final _WorkerHandle _playback;
+  late final _WorkerHandle _foreground;
+  late final _WorkerHandle _background;
+
+  Map<String, dynamic> _cloneCookieSnapshot() {
+    if (_cookieSnapshot.isEmpty) return const {};
+    return jsonDecode(jsonEncode(_cookieSnapshot)) as Map<String, dynamic>;
+  }
+
+  void _handleWorkerCookiesChanged(
+    _WorkerHandle source,
+    String pluginId,
+    Map<String, dynamic>? cookies,
+  ) {
+    if (pluginId.isEmpty) return;
+    if (cookies == null || cookies.isEmpty) {
+      _cookieSnapshot.remove(pluginId);
+    } else {
+      _cookieSnapshot[pluginId] = cookies;
+    }
+    for (final w in [_playback, _foreground, _background]) {
+      if (!identical(w, source)) {
+        w.syncCookiesIfRunning(pluginId, cookies);
+      }
+    }
+    _onCookiesChanged?.call(_cloneCookieSnapshot());
+  }
 
   Future<String> _loadRuntimeScript() async {
     return _cachedRuntimeScript ??= _preloadedRuntimeScript ??
@@ -94,8 +151,10 @@ class QuickJsPluginEngine implements JsEngine {
     );
   }
 
-  /// Clears per-plugin cookies across all worker Isolates.
+  /// Clears per-plugin cookies across all worker Isolates and persisted storage.
   Future<void> clearPluginCookies(String pluginId) async {
+    _cookieSnapshot.remove(pluginId);
+    _onCookiesChanged?.call(_cloneCookieSnapshot());
     await Future.wait([
       _playback.clearCookiesIfRunning(pluginId),
       _foreground.clearCookiesIfRunning(pluginId),
@@ -112,9 +171,16 @@ class QuickJsPluginEngine implements JsEngine {
 }
 
 class _WorkerHandle {
-  _WorkerHandle(this.debugName);
+  _WorkerHandle(
+    this.debugName, {
+    required this.getInitialCookies,
+    required this.onCookiesChanged,
+  });
 
   final String debugName;
+  final Map<String, dynamic> Function() getInitialCookies;
+  final void Function(String pluginId, Map<String, dynamic>? cookies)
+      onCookiesChanged;
   Isolate? _isolate;
   SendPort? _workerPort;
   ReceivePort? _responsePort;
@@ -140,6 +206,7 @@ class _WorkerHandle {
           handshakePort: handshakePort.sendPort,
           responsePort: _responsePort!.sendPort,
           runtimeScript: runtimeScript,
+          initialCookies: getInitialCookies(),
         ),
         debugName: debugName,
       );
@@ -162,6 +229,15 @@ class _WorkerHandle {
 
   void _onWorkerResponse(dynamic message) {
     if (message is! Map) return;
+    if (message['event'] == 'cookiesChanged') {
+      final pluginId = message['pluginId']?.toString() ?? '';
+      final rawCookies = message['cookies'];
+      final cookies = rawCookies is Map
+          ? Map<String, dynamic>.from(rawCookies)
+          : null;
+      onCookiesChanged(pluginId, cookies);
+      return;
+    }
     final id = message['id'] as int?;
     if (id == null) return;
     final completer = _pending.remove(id);
@@ -173,6 +249,16 @@ class _WorkerHandle {
         StateError(message['error']?.toString() ?? '插件执行失败'),
       );
     }
+  }
+
+  void syncCookiesIfRunning(String pluginId, Map<String, dynamic>? cookies) {
+    final port = _workerPort;
+    if (port == null) return;
+    port.send({
+      'cmd': 'syncCookies',
+      'pluginId': pluginId,
+      'cookies': cookies,
+    });
   }
 
   Future<dynamic> send(
@@ -222,11 +308,13 @@ class _WorkerBootstrap {
     required this.handshakePort,
     required this.responsePort,
     required this.runtimeScript,
+    required this.initialCookies,
   });
 
   final SendPort handshakePort;
   final SendPort responsePort;
   final String runtimeScript;
+  final Map<String, dynamic> initialCookies;
 }
 
 /// Entry point running completely inside the background Isolate.
@@ -235,6 +323,7 @@ Future<void> _workerMain(_WorkerBootstrap boot) async {
   final worker = _IsolateJsWorker(
     responsePort: boot.responsePort,
     runtimeScript: boot.runtimeScript,
+    initialCookies: boot.initialCookies,
   );
 
   try {
@@ -254,6 +343,15 @@ Future<void> _workerMain(_WorkerBootstrap boot) async {
       commandPort.close();
       break;
     }
+    if (cmd == 'syncCookies') {
+      final pluginId = msg['pluginId']?.toString() ?? '';
+      final rawCookies = msg['cookies'];
+      worker.syncCookiesFromHost(
+        pluginId,
+        rawCookies is Map ? Map<String, dynamic>.from(rawCookies) : null,
+      );
+      continue;
+    }
     worker.enqueue(Map<String, dynamic>.from(msg));
   }
 }
@@ -262,14 +360,36 @@ class _IsolateJsWorker {
   _IsolateJsWorker({
     required this.responsePort,
     required this.runtimeScript,
-  });
+    required Map<String, dynamic> initialCookies,
+  }) {
+    _cookieStore = MemoryPluginCookieStore(
+      onChanged: _onLocalCookiesChanged,
+    );
+    if (initialCookies.isNotEmpty) {
+      _cookieStore.importAll(initialCookies, notify: false);
+    }
+    _bridge = DioPluginHostBridge(cookieStore: _cookieStore);
+  }
 
   final SendPort responsePort;
   final String runtimeScript;
 
   late final JavascriptRuntime _runtime;
-  final DioPluginHostBridge _bridge = DioPluginHostBridge();
+  late final MemoryPluginCookieStore _cookieStore;
+  late final DioPluginHostBridge _bridge;
   Future<void> _serial = Future.value();
+
+  void _onLocalCookiesChanged(String pluginId) {
+    responsePort.send({
+      'event': 'cookiesChanged',
+      'pluginId': pluginId,
+      'cookies': _cookieStore.exportPlugin(pluginId),
+    });
+  }
+
+  void syncCookiesFromHost(String pluginId, Map<String, dynamic>? cookies) {
+    _cookieStore.replacePlugin(pluginId, cookies, notify: false);
+  }
 
   String _activePluginId = '';
   bool _allowCookies = false;
@@ -332,7 +452,11 @@ class _IsolateJsWorker {
     final cmd = msg['cmd']?.toString();
     switch (cmd) {
       case 'clearCookies':
-        _bridge.cookieStore.clearAll(msg['pluginId']?.toString() ?? '');
+        _cookieStore.replacePlugin(
+          msg['pluginId']?.toString() ?? '',
+          null,
+          notify: false,
+        );
         return true;
 
       case 'describe':

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -44,7 +45,24 @@ Future<void> main() async {
   });
 
   final storage = await PrismauraStorage.openPersistent();
-  final jsEngine = QuickJsPluginEngine();
+  Map<String, dynamic>? persistedCookies;
+  try {
+    final raw = storage.getKv('plugin_cookies_v1');
+    if (raw != null && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        persistedCookies = Map<String, dynamic>.from(decoded);
+      }
+    }
+  } catch (_) {}
+  final jsEngine = QuickJsPluginEngine(
+    initialCookies: persistedCookies,
+    onCookiesChanged: (cookies) {
+      try {
+        storage.setKv('plugin_cookies_v1', jsonEncode(cookies));
+      } catch (_) {}
+    },
+  );
   // Pre-warm QuickJS + plugin-runtime.js in background Isolate without blocking first frame.
   unawaited(jsEngine.ensureInitialized());
 

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
@@ -28,6 +30,9 @@ class EntityDetailPage extends ConsumerStatefulWidget {
 }
 
 class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
+  static const int _playlistTtlMs = 6 * 60 * 60 * 1000; // 6 hours
+  static const int _topListTtlMs = 60 * 60 * 1000; // 1 hour
+
   late RemoteEntity _entity;
   final List<MusicItem> _tracks = [];
   final List<RemoteEntity> _artistAlbums = [];
@@ -36,17 +41,97 @@ class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
   bool _loading = true;
   String? _error;
 
+  String get _cacheKey =>
+      'entity_detail_cache_v1_${widget.kind.name}_${widget.plugin.id}_${widget.entity.id}';
+
+  int get _ttlMs =>
+      widget.kind == EntityDetailKind.topList ? _topListTtlMs : _playlistTtlMs;
+
   @override
   void initState() {
     super.initState();
     _entity = widget.entity;
-    _loadNextPage();
-    if (widget.kind == EntityDetailKind.artist) {
-      _loadArtistAlbums();
+    final fresh = _hydrateFromDisk();
+    if (fresh) {
+      _loading = false;
+    } else {
+      _loadNextPage(replace: _tracks.isNotEmpty);
+      if (widget.kind == EntityDetailKind.artist) {
+        _loadArtistAlbums();
+      }
     }
   }
 
-  Future<void> _loadNextPage() async {
+  bool _hydrateFromDisk() {
+    final raw = ref.read(storageProvider).getKv(_cacheKey);
+    if (raw == null || raw.isEmpty) return false;
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final tracks = (map['tracks'] as List?)
+              ?.whereType<Map>()
+              .map((e) => MusicItem.fromPluginJson(
+                  widget.plugin.id, Map<String, dynamic>.from(e)))
+              .toList() ??
+          const <MusicItem>[];
+      if (tracks.isEmpty) return false;
+      if (map['entity'] is Map) {
+        _entity = RemoteEntity.fromPluginJson(
+          widget.plugin.id,
+          Map<String, dynamic>.from(map['entity'] as Map),
+        );
+      }
+      _tracks
+        ..clear()
+        ..addAll(tracks);
+      final albums = (map['artistAlbums'] as List?)
+              ?.whereType<Map>()
+              .map((e) => RemoteEntity.fromPluginJson(
+                  widget.plugin.id, Map<String, dynamic>.from(e)))
+              .toList() ??
+          const <RemoteEntity>[];
+      _artistAlbums
+        ..clear()
+        ..addAll(albums);
+      _page = (map['page'] as num?)?.toInt() ?? 2;
+      _isEnd = map['isEnd'] == true;
+      final updatedAtMs = (map['updatedAtMs'] as num?)?.toInt() ?? 0;
+      return (DateTime.now().millisecondsSinceEpoch - updatedAtMs) < _ttlMs;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _persistToDisk() {
+    if (_tracks.isEmpty) return;
+    try {
+      final payload = {
+        'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+        'entity': _entity.toPluginPayload(),
+        'tracks': _tracks.take(300).map((e) => e.toPluginPayload()).toList(),
+        'artistAlbums':
+            _artistAlbums.take(40).map((e) => e.toPluginPayload()).toList(),
+        'page': _page,
+        'isEnd': _isEnd,
+      };
+      ref.read(storageProvider).setKv(_cacheKey, jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  Future<void> _refresh() async {
+    if (_loading) return;
+    setState(() {
+      _page = 1;
+      _isEnd = false;
+      _error = null;
+    });
+    await _loadNextPage(replace: true);
+    if (widget.kind == EntityDetailKind.artist) {
+      await _loadArtistAlbums();
+    }
+  }
+
+  Future<void> _loadNextPage({bool replace = false}) async {
+    final targetPage = replace ? 1 : _page;
     setState(() {
       _loading = true;
       _error = null;
@@ -58,31 +143,33 @@ class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
           widget.plugin,
           _entity,
           type: 'music',
-          page: _page,
+          page: targetPage,
         );
         if (!mounted) return;
         setState(() {
+          if (replace) _tracks.clear();
           _tracks.addAll(res.data.whereType<MusicItem>());
           _isEnd = res.isEnd;
-          _page = res.nextPage ?? (_page + 1);
+          _page = res.nextPage ?? (targetPage + 1);
           _loading = false;
         });
+        _persistToDisk();
       } else {
         final DetailPageResult res = switch (widget.kind) {
           EntityDetailKind.playlist => await manager.getPlaylistInfo(
               widget.plugin,
               _entity,
-              page: _page,
+              page: targetPage,
             ),
           EntityDetailKind.album => await manager.getAlbumInfo(
               widget.plugin,
               _entity,
-              page: _page,
+              page: targetPage,
             ),
           EntityDetailKind.topList => await manager.getTopListDetail(
               widget.plugin,
               _entity,
-              page: _page,
+              page: targetPage,
             ),
           EntityDetailKind.artist =>
             const DetailPageResult(tracks: [], isEnd: true),
@@ -90,11 +177,13 @@ class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
         if (!mounted) return;
         setState(() {
           if (res.entity != null) _entity = res.entity!;
+          if (replace) _tracks.clear();
           _tracks.addAll(res.tracks);
           _isEnd = res.isEnd;
-          _page = res.nextPage ?? (_page + 1);
+          _page = res.nextPage ?? (targetPage + 1);
           _loading = false;
         });
+        _persistToDisk();
       }
     } catch (e) {
       if (!mounted) return;
@@ -119,6 +208,7 @@ class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
           ..clear()
           ..addAll(res.data.whereType<RemoteEntity>());
       });
+      _persistToDisk();
     } catch (_) {}
   }
 
@@ -131,6 +221,26 @@ class _EntityDetailPageState extends ConsumerState<EntityDetailPage> {
         child: Column(
           children: [
           PrismWindowTitleBar(
+            trailing: Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Tooltip(
+                message: '刷新列表',
+                child: SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    iconSize: 17,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(32, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: Icon(Icons.refresh_rounded, color: p.textSecondary),
+                    onPressed: _refresh,
+                  ),
+                ),
+              ),
+            ),
             leading: Padding(
               padding: const EdgeInsets.only(left: 16),
               child: Row(

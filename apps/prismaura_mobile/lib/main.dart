@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
@@ -34,7 +35,24 @@ Future<void> main() async {
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 
   final storage = await PrismauraStorage.openPersistent();
-  final jsEngine = QuickJsPluginEngine();
+  Map<String, dynamic>? persistedCookies;
+  try {
+    final raw = storage.getKv('plugin_cookies_v1');
+    if (raw != null && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        persistedCookies = Map<String, dynamic>.from(decoded);
+      }
+    }
+  } catch (_) {}
+  final jsEngine = QuickJsPluginEngine(
+    initialCookies: persistedCookies,
+    onCookiesChanged: (cookies) {
+      try {
+        storage.setKv('plugin_cookies_v1', jsonEncode(cookies));
+      } catch (_) {}
+    },
+  );
   unawaited(jsEngine.ensureInitialized());
 
   runApp(

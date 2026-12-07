@@ -147,12 +147,13 @@ QrLoginAction resolveQrLoginAction({
       lowerQr.contains('music.163.com');
   if (isNetEase) {
     return QrLoginAction(
-      kind: QrLoginActionKind.saveAndOpenApp,
+      kind: QrLoginActionKind.saveAndOpenScanner,
       targetAppName: '网易云音乐',
-      buttonLabel: '保存并打开网易云音乐',
-      hint: '点击保存二维码卡片并切到网易云，点右上/左上角扫一扫选相册第 1 张即可',
+      buttonLabel: '保存并打开网易云扫一扫',
+      hint: '点击保存二维码卡片并直达网易云扫一扫，选相册第 1 张确认后切回即可',
       cardFooterHint: '打开网易云音乐扫一扫 · 从相册选取此卡片登录',
       launchUris: [
+        Uri.parse('orpheus://scan'),
         Uri.parse('orpheus://'),
         Uri.parse('orpheuswidget://'),
       ],

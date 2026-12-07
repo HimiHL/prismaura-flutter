@@ -13,6 +13,7 @@ import '../pages/library_page.dart';
 import '../pages/now_playing_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
+import '../services/artwork_disk_cache.dart';
 import '../services/mobile_media_session.dart';
 import '../state/app_providers.dart';
 import '../theme/aurora_themes.dart';
@@ -27,11 +28,15 @@ class MobileShell extends ConsumerStatefulWidget {
   ConsumerState<MobileShell> createState() => _MobileShellState();
 }
 
-class _MobileShellState extends ConsumerState<MobileShell> {
+class _MobileShellState extends ConsumerState<MobileShell>
+    with WidgetsBindingObserver {
   int _navIndex = 0;
   bool _showQueue = false;
   double _chrome = 128;
+  AudioSession? _audioSession;
   bool _pausedByInterruption = false;
+  bool _duckedByInterruption = false;
+  double? _volumeBeforeDuck;
   StreamSubscription<AudioInterruptionEvent>? _interruptions;
   StreamSubscription<void>? _noisySub;
   PlaybackNotifier? _playbackNotifier;
@@ -49,6 +54,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_bindAudioSession());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -63,32 +69,102 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     });
   }
 
+  Future<void> _activateAudioSession() async {
+    try {
+      final session = _audioSession ?? await AudioSession.instance;
+      _audioSession = session;
+      await session.setActive(true);
+    } catch (_) {}
+  }
+
+  Future<void> _resumeAfterInterruption() async {
+    if (!mounted || !_pausedByInterruption) return;
+    _pausedByInterruption = false;
+    await _activateAudioSession();
+    if (!mounted) return;
+    if (!ref.read(playbackProvider).isPlaying) {
+      await ref.read(playbackProvider.notifier).togglePlayPause();
+    }
+  }
+
+  void _restoreDuckVolume() {
+    if (!_duckedByInterruption) return;
+    _duckedByInterruption = false;
+    final prev = _volumeBeforeDuck;
+    _volumeBeforeDuck = null;
+    if (prev != null && mounted) {
+      unawaited(ref.read(playbackProvider.notifier).setVolume(prev));
+    }
+  }
+
   Future<void> _bindAudioSession() async {
     try {
       final session = await AudioSession.instance;
+      _audioSession = session;
       await session.configure(const AudioSessionConfiguration.music());
+      if (mounted && ref.read(playbackProvider).isPlaying) {
+        await session.setActive(true);
+      }
       _interruptions = session.interruptionEventStream.listen((event) {
         if (!mounted) return;
-        final playing = ref.read(playbackProvider).isPlaying;
-        if (event.begin && playing) {
-          _pausedByInterruption = true;
-          ref.read(playbackProvider.notifier).togglePlayPause();
-        } else if (!event.begin && _pausedByInterruption) {
-          _pausedByInterruption = false;
-          ref.read(playbackProvider.notifier).togglePlayPause();
+        final pb = ref.read(playbackProvider);
+        if (event.begin) {
+          switch (event.type) {
+            case AudioInterruptionType.duck:
+              if (pb.isPlaying && !_duckedByInterruption) {
+                _duckedByInterruption = true;
+                _volumeBeforeDuck = pb.volume;
+                final ducked = (pb.volume * 0.25).clamp(5.0, pb.volume);
+                unawaited(ref.read(playbackProvider.notifier).setVolume(ducked));
+              }
+            case AudioInterruptionType.pause:
+              if (pb.isPlaying) {
+                _pausedByInterruption = true;
+                unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
+              }
+            case AudioInterruptionType.unknown:
+              if (pb.isPlaying) {
+                _pausedByInterruption = false;
+                unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
+              }
+          }
+        } else {
+          switch (event.type) {
+            case AudioInterruptionType.duck:
+              _restoreDuckVolume();
+            case AudioInterruptionType.pause:
+              _restoreDuckVolume();
+              unawaited(_resumeAfterInterruption());
+            case AudioInterruptionType.unknown:
+              _restoreDuckVolume();
+          }
         }
       });
       _noisySub = session.becomingNoisyEventStream.listen((_) {
         if (!mounted) return;
+        _pausedByInterruption = false;
         if (ref.read(playbackProvider).isPlaying) {
-          ref.read(playbackProvider.notifier).togglePlayPause();
+          unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
         }
       });
     } catch (_) {}
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _restoreDuckVolume();
+      if (_pausedByInterruption) {
+        unawaited(_resumeAfterInterruption());
+      } else if (ref.read(playbackProvider).isPlaying) {
+        unawaited(_activateAudioSession());
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     final notifier = _playbackNotifier;
     if (notifier != null) {
       PrismMediaSessionHandler.instance?.detach(notifier);
@@ -100,6 +176,16 @@ class _MobileShellState extends ConsumerState<MobileShell> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<bool>(playbackProvider.select((s) => s.isPlaying), (prev, next) {
+      if (next && prev != true) {
+        _pausedByInterruption = false;
+        ArtworkDiskCache.instance.setAudioPriorityBusy(false);
+        unawaited(_activateAudioSession());
+      }
+    });
+    ref.listen<bool>(playbackProvider.select((s) => s.isBuffering), (_, next) {
+      ArtworkDiskCache.instance.setAudioPriorityBusy(next);
+    });
     ref.listen<PlaybackState>(playbackProvider, (_, next) {
       PrismMediaSessionHandler.instance?.syncFromPlayback(next);
     });

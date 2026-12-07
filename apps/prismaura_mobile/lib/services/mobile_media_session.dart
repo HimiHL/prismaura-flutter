@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:audio_service/audio_service.dart' as audio_svc;
 import 'package:flutter/foundation.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
 import '../state/app_providers.dart' as app;
 import '../widgets/artwork_image.dart';
+import 'artwork_disk_cache.dart';
 
 /// Bridges PrismAura's shared [PlaybackNotifier] to iOS Control Center / Lock Screen
 /// (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`) and Android Media Notification
@@ -21,8 +24,8 @@ class PrismMediaSessionHandler extends audio_svc.BaseAudioHandler
           androidNotificationChannelId:
               'com.prismaura.prismaura_mobile.channel.audio',
           androidNotificationChannelName: 'PrismAura 播放控制',
-          androidNotificationOngoing: true,
-          androidStopForegroundOnPause: true,
+          androidNotificationOngoing: false,
+          androidStopForegroundOnPause: false,
           androidNotificationIcon: 'mipmap/ic_launcher',
         ),
       );
@@ -78,24 +81,30 @@ class PrismMediaSessionHandler extends audio_svc.BaseAudioHandler
     if (force || itemKey != _lastItemKey || effectiveDuration != _lastDuration) {
       _lastItemKey = itemKey;
       _lastDuration = effectiveDuration;
-      Uri? artUri;
       final rawArt = cleanArtworkUrl(track.artwork);
-      if (rawArt.startsWith('http')) {
-        artUri = Uri.tryParse(rawArt);
-      }
-      mediaItem.add(
-        audio_svc.MediaItem(
-          id: track.key,
-          title: decodeHtmlEntities(track.title),
-          artist: decodeHtmlEntities(track.artist),
-          album: track.album.trim().isNotEmpty
-              ? decodeHtmlEntities(track.album)
-              : null,
-          duration: effectiveDuration > Duration.zero ? effectiveDuration : null,
-          artUri: artUri,
-          artHeaders: artworkRequestHeaders(rawArt),
-        ),
+      final cachedArt =
+          rawArt.startsWith('http') ? ArtworkDiskCache.instance.getCachedFileSync(rawArt) : null;
+      final baseItem = audio_svc.MediaItem(
+        id: track.key,
+        title: decodeHtmlEntities(track.title),
+        artist: decodeHtmlEntities(track.artist),
+        album: track.album.trim().isNotEmpty
+            ? decodeHtmlEntities(track.album)
+            : null,
+        duration: effectiveDuration > Duration.zero ? effectiveDuration : null,
+        artUri: cachedArt != null ? Uri.file(cachedArt.path) : null,
       );
+      mediaItem.add(baseItem);
+
+      if (cachedArt == null && rawArt.startsWith('http')) {
+        final targetKey = itemKey;
+        unawaited(
+          ArtworkDiskCache.instance.getOrFetch(rawArt).then((file) {
+            if (file == null || _lastItemKey != targetKey) return;
+            mediaItem.add(baseItem.copyWith(artUri: Uri.file(file.path)));
+          }),
+        );
+      }
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;

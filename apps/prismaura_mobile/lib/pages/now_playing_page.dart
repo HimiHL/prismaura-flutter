@@ -149,14 +149,7 @@ class NowPlayingPage extends ConsumerWidget {
               opacity: p.isDark ? 0.24 : 0.14,
               child: ImageFiltered(
                 imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-                child: Image.network(
-                  artUrl,
-                  headers: artworkRequestHeaders(artUrl),
-                  cacheWidth: 160,
-                  gaplessPlayback: true,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                ),
+                child: CachedArtworkBackdrop(url: artUrl),
               ),
             ),
           DecoratedBox(

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
@@ -12,10 +14,14 @@ import 'mv_player_page.dart';
 
 class _CloudPluginCache {
   List<RemoteEntity>? userPlaylists;
+  int userPlaylistsAtMs = 0;
   List<MusicItem>? dailyTracks;
+  int dailyTracksAtMs = 0;
   List<MusicItem>? radarTracks;
+  int radarTracksAtMs = 0;
   int radarNextPage = 2;
   bool radarEnded = true;
+  bool hydrated = false;
 }
 
 class CloudPage extends ConsumerStatefulWidget {
@@ -26,20 +32,98 @@ class CloudPage extends ConsumerStatefulWidget {
 }
 
 class _CloudPageState extends ConsumerState<CloudPage> {
+  static const int _playlistsTtlMs = 6 * 60 * 60 * 1000; // 6 hours
+  static const int _dailyTtlMs = 30 * 60 * 1000; // 30 minutes
+
   String? _selectedPluginId;
   int _section = 0;
   final Map<String, _CloudPluginCache> _cache = {};
   bool _loading = false;
   String? _error;
 
+  String _diskKey(String pluginId) => 'cloud_cache_v1_$pluginId';
+
+  void _hydrateFromDisk(String pluginId, _CloudPluginCache entry) {
+    if (entry.hydrated) return;
+    entry.hydrated = true;
+    final raw = ref.read(storageProvider).getKv(_diskKey(pluginId));
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (map['userPlaylists'] is List) {
+        entry.userPlaylists = (map['userPlaylists'] as List)
+            .whereType<Map>()
+            .map((e) => RemoteEntity.fromPluginJson(
+                pluginId, Map<String, dynamic>.from(e)))
+            .toList();
+        entry.userPlaylistsAtMs =
+            (map['userPlaylistsAtMs'] as num?)?.toInt() ?? 0;
+      }
+      if (map['dailyTracks'] is List) {
+        entry.dailyTracks = (map['dailyTracks'] as List)
+            .whereType<Map>()
+            .map((e) => MusicItem.fromPluginJson(
+                pluginId, Map<String, dynamic>.from(e)))
+            .toList();
+        entry.dailyTracksAtMs = (map['dailyTracksAtMs'] as num?)?.toInt() ?? 0;
+      }
+      if (map['radarTracks'] is List) {
+        entry.radarTracks = (map['radarTracks'] as List)
+            .whereType<Map>()
+            .map((e) => MusicItem.fromPluginJson(
+                pluginId, Map<String, dynamic>.from(e)))
+            .toList();
+        entry.radarTracksAtMs = (map['radarTracksAtMs'] as num?)?.toInt() ?? 0;
+        entry.radarNextPage = (map['radarNextPage'] as num?)?.toInt() ?? 2;
+        entry.radarEnded = map['radarEnded'] != false;
+      }
+    } catch (_) {}
+  }
+
+  void _persistToDisk(String pluginId, _CloudPluginCache entry) {
+    try {
+      final payload = <String, dynamic>{
+        if (entry.userPlaylists != null) ...{
+          'userPlaylists': entry.userPlaylists!
+              .take(200)
+              .map((e) => e.toPluginPayload())
+              .toList(),
+          'userPlaylistsAtMs': entry.userPlaylistsAtMs,
+        },
+        if (entry.dailyTracks != null) ...{
+          'dailyTracks': entry.dailyTracks!
+              .take(150)
+              .map((e) => e.toPluginPayload())
+              .toList(),
+          'dailyTracksAtMs': entry.dailyTracksAtMs,
+        },
+        if (entry.radarTracks != null) ...{
+          'radarTracks': entry.radarTracks!
+              .take(150)
+              .map((e) => e.toPluginPayload())
+              .toList(),
+          'radarTracksAtMs': entry.radarTracksAtMs,
+          'radarNextPage': entry.radarNextPage,
+          'radarEnded': entry.radarEnded,
+        },
+      };
+      ref.read(storageProvider).setKv(_diskKey(pluginId), jsonEncode(payload));
+    } catch (_) {}
+  }
+
   Future<void> _load(InstalledPlugin plugin, {bool force = false}) async {
     final entry = _cache.putIfAbsent(plugin.id, () => _CloudPluginCache());
-    final hasCached = switch (_section) {
-      0 => entry.userPlaylists != null,
-      1 => entry.dailyTracks != null,
-      _ => entry.radarTracks != null,
+    _hydrateFromDisk(plugin.id, entry);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final hasFreshCache = switch (_section) {
+      0 => entry.userPlaylists != null &&
+          (now - entry.userPlaylistsAtMs) < _playlistsTtlMs,
+      1 => entry.dailyTracks != null &&
+          (now - entry.dailyTracksAtMs) < _dailyTtlMs,
+      _ => entry.radarTracks != null &&
+          (now - entry.radarTracksAtMs) < _dailyTtlMs,
     };
-    if (!force && hasCached) {
+    if (!force && hasFreshCache) {
       setState(() {
         _selectedPluginId = plugin.id;
         _error = null;
@@ -55,13 +139,18 @@ class _CloudPageState extends ConsumerState<CloudPage> {
     });
     final manager = ref.read(pluginManagerProvider);
     try {
+      final ts = DateTime.now().millisecondsSinceEpoch;
       if (_section == 0 && plugin.meta.capabilities.canShowUserPlaylists) {
         final res = await manager.getUserPlaylists(plugin, forceRefresh: force);
         entry.userPlaylists = res.data;
+        entry.userPlaylistsAtMs = ts;
+        _persistToDisk(plugin.id, entry);
       } else if (_section == 1 && plugin.meta.capabilities.dailyRecommend) {
         final res =
             await manager.getDailyRecommendations(plugin, forceRefresh: force);
         entry.dailyTracks = res.data;
+        entry.dailyTracksAtMs = ts;
+        _persistToDisk(plugin.id, entry);
       } else if (_section == 2 && plugin.meta.capabilities.personalRadar) {
         final res = await manager.getPersonalRadar(
           plugin,
@@ -70,8 +159,10 @@ class _CloudPageState extends ConsumerState<CloudPage> {
           forceRefresh: force,
         );
         entry.radarTracks = res.data;
+        entry.radarTracksAtMs = ts;
         entry.radarNextPage = res.nextPage ?? 2;
         entry.radarEnded = res.isEnd;
+        _persistToDisk(plugin.id, entry);
       }
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
