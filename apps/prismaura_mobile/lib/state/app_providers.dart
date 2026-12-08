@@ -793,11 +793,24 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   final Map<int, Completer<void>> _switchWaiters = {};
   Timer? _diskCacheTimer;
   bool _playingFromDiskCache = false;
+  Timer? _networkRecoveryTimer;
+  bool _pendingNetworkRecovery = false;
+  String? _networkRecoveryTrackKey;
+  Duration _networkRecoveryPos = Duration.zero;
+  int _networkRecoveryAttempts = 0;
+  static const List<int> _networkBackoffSeconds = [3, 6, 12, 20];
 
   PrismauraPlayerEngine get _player => _ref.read(playerEngineProvider);
   PluginManager get _manager => _ref.read(pluginManagerProvider);
   PrismauraStorage get _storage => _ref.read(storageProvider);
-  AudioDiskCache get _diskCache => _ref.read(audioDiskCacheProvider);
+  AudioDiskCache? _cachedDiskCache;
+  AudioDiskCache get _diskCache {
+    final cached = _cachedDiskCache;
+    if (cached != null) return cached;
+    final resolved = _ref.read(audioDiskCacheProvider);
+    _cachedDiskCache = resolved;
+    return resolved;
+  }
 
   void _init() {
     final savedVol = double.tryParse(_storage.getKv('playback_volume') ?? '');
@@ -932,8 +945,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         if (_retriedErrorCount < 1) {
           _retriedErrorCount++;
           debugPrint('[PrismAura Playback] retrying once with forceRefresh=true');
-          unawaited(_playCurrent(forceRefresh: true, resumePos: state.position));
+          unawaited(_playCurrent(
+            forceRefresh: true,
+            resumePos: state.position,
+            isNetworkRetry: true,
+          ));
           return;
+        }
+        if (!_userPaused) {
+          _scheduleNetworkRecovery(resumePos: state.position);
         }
       }
       state = state.copyWith(
@@ -944,6 +964,22 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _subs.add(_player.completedStream.listen((completed) {
       if (_switching) return;
       if (completed) {
+        final dur = state.duration;
+        final pos = state.position;
+        final isPrematureRemoteEof = !_playingFromDiskCache &&
+            !_userPaused &&
+            dur > const Duration(seconds: 15) &&
+            pos > const Duration(seconds: 2) &&
+            pos < dur - const Duration(seconds: 8);
+        if (isPrematureRemoteEof) {
+          debugPrint(
+            '[PrismAura Playback] premature remote EOF at ${pos.inSeconds}s/${dur.inSeconds}s -> scheduling network recovery',
+          );
+          _wasPlaying = false;
+          state = state.copyWith(isPlaying: false, isBuffering: true);
+          _scheduleNetworkRecovery(resumePos: pos);
+          return;
+        }
         _onTrackEnded();
       }
     }));
@@ -1082,11 +1118,93 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     await _playCurrent();
   }
 
+  /// Clears any pending weak-network auto-recovery timer/state.
+  void _clearNetworkRecovery({bool resetAttempts = true}) {
+    _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer = null;
+    if (resetAttempts) {
+      _pendingNetworkRecovery = false;
+      _networkRecoveryTrackKey = null;
+      _networkRecoveryPos = Duration.zero;
+      _networkRecoveryAttempts = 0;
+    }
+  }
+
+  /// Schedules bounded exponential-backoff recovery when weak network interrupts
+  /// playback or track resolution. Keeps [_pendingNetworkRecovery] armed even
+  /// after timer attempts exhaust so foreground resume can recover immediately.
+  void _scheduleNetworkRecovery({required Duration resumePos}) {
+    if (_userPaused) return;
+    final cur = _queue.currentTrack;
+    if (cur == null) return;
+    if (_networkRecoveryTrackKey != cur.key) {
+      _networkRecoveryTrackKey = cur.key;
+      _networkRecoveryAttempts = 0;
+    }
+    _pendingNetworkRecovery = true;
+    _networkRecoveryPos = resumePos;
+    _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer = null;
+
+    if (_networkRecoveryAttempts >= _networkBackoffSeconds.length) {
+      debugPrint(
+        '[PrismAura Playback] backoff exhausted for "${cur.title}"; armed for foreground/network recovery',
+      );
+      return;
+    }
+    final delaySec = _networkBackoffSeconds[_networkRecoveryAttempts++];
+    final expectedToken = _playToken;
+    final expectedKey = cur.key;
+    debugPrint(
+      '[PrismAura Playback] scheduling network recovery #$_networkRecoveryAttempts in ${delaySec}s at ${resumePos.inSeconds}s',
+    );
+    _networkRecoveryTimer = Timer(Duration(seconds: delaySec), () {
+      _networkRecoveryTimer = null;
+      if (!_pendingNetworkRecovery || _userPaused || _switching) return;
+      if (_playToken != expectedToken) return;
+      if (_queue.currentTrack?.key != expectedKey) return;
+      if (state.isPlaying) {
+        _clearNetworkRecovery(resetAttempts: true);
+        return;
+      }
+      unawaited(_playCurrent(
+        forceRefresh: true,
+        resumePos: _networkRecoveryPos,
+        isNetworkRetry: true,
+      ));
+    });
+  }
+
+  /// Called when the app returns to foreground (e.g. after iOS suspended a
+  /// stalled background session) to resume a track interrupted by network loss.
+  Future<void> retryPendingNetworkRecovery() async {
+    if (!_pendingNetworkRecovery || _userPaused || _switching || state.isPlaying) {
+      return;
+    }
+    final cur = _queue.currentTrack;
+    if (cur == null || cur.key != _networkRecoveryTrackKey) {
+      _clearNetworkRecovery(resetAttempts: true);
+      return;
+    }
+    _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer = null;
+    _networkRecoveryAttempts = 0;
+    debugPrint(
+      '[PrismAura Playback] foreground recovery -> resuming "${cur.title}" at ${_networkRecoveryPos.inSeconds}s',
+    );
+    await _playCurrent(
+      forceRefresh: true,
+      resumePos: _networkRecoveryPos,
+      isNetworkRetry: true,
+    );
+  }
+
   Future<void> togglePlayPause() async {
     if (_queue.currentTrack == null) return;
     if (_switching) {
       // Mid-resolve: toggle intended play/pause state so completion honors user's choice.
       _userPaused = !_userPaused;
+      if (_userPaused) _clearNetworkRecovery(resetAttempts: true);
       state = state.copyWith(isPlaying: !_userPaused);
       return;
     }
@@ -1096,6 +1214,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     } else {
       _userPaused = state.isPlaying;
       if (_userPaused) {
+        _clearNetworkRecovery(resetAttempts: true);
         _saveSnapshot();
       }
       await _player.playOrPause();
@@ -1106,6 +1225,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   /// while buffering/opening a new track, e.g. when a sleep timer fires).
   Future<void> pause() async {
     _userPaused = true;
+    _clearNetworkRecovery(resetAttempts: true);
     if (state.isPlaying) {
       state = state.copyWith(isPlaying: false);
     }
@@ -1187,6 +1307,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   Future<void> _playCurrent({
     bool forceRefresh = false,
     Duration? resumePos,
+    bool isNetworkRetry = false,
   }) {
     final track = _queue.currentTrack;
     if (track == null) return Future.value();
@@ -1194,6 +1315,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _diskCacheTimer?.cancel();
     _diskCacheTimer = null;
     _diskCache.cancelActiveDownload();
+    _clearNetworkRecovery(resetAttempts: !isNetworkRetry);
     _playingFromDiskCache = false;
     _pendingForceRefresh = forceRefresh;
     _pendingResumePos = resumePos;
@@ -1390,6 +1512,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
               ? '音源解析失败（${track.title}）：$primaryError'
               : '无法解析音源播放地址（${track.title}）',
         );
+        if (!_userPaused) {
+          _scheduleNetworkRecovery(resumePos: resumePos ?? Duration.zero);
+        }
         return;
       }
 
@@ -1441,6 +1566,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         // Ensure libmpv unpauses cleanly even if a prior pause() or EOF state raced with open().
         await _player.play();
         _wasPlaying = true;
+        _clearNetworkRecovery(resetAttempts: true);
         state = state.copyWith(isPlaying: true, isBuffering: false);
         if (!fromDiskCache && _diskCache.enabled) {
           _scheduleDiskCache(token, track, preferredQuality, source);
@@ -1459,6 +1585,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         lyricsLoading: false,
         errorMessage: '播放失败: $e',
       );
+      if (!_userPaused) {
+        _scheduleNetworkRecovery(resumePos: resumePos ?? state.position);
+      }
     }
   }
 
@@ -1885,7 +2014,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   @override
   void dispose() {
     _diskCacheTimer?.cancel();
-    _diskCache.cancelActiveDownload();
+    _networkRecoveryTimer?.cancel();
+    _cachedDiskCache?.cancelActiveDownload();
     for (final s in _subs) {
       s.cancel();
     }

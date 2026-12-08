@@ -37,8 +37,11 @@ class PrismauraPlayerEngine {
   final _volumeCtrl = StreamController<double>.broadcast();
 
   double _cachedVolume = 85;
-  bool _hadCencKey = false;
+  String _lastDemuxerLavfOpts = '';
   bool _repeatOne = false;
+
+  static const String _httpReconnectLavfOpts =
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5';
 
   Player _ensureAudioPlayer() {
     if (_audioPlayer != null) return _audioPlayer!;
@@ -127,16 +130,12 @@ class PrismauraPlayerEngine {
     final player = _ensureAudioPlayer();
     final native = player.platform;
 
-    if (_hadCencKey) {
-      await _setMpvProperty(native, 'demuxer-lavf-o', '');
-      _hadCencKey = false;
-    }
-
     String openUrl = source.url;
     final isRemote =
         openUrl.startsWith('http://') || openUrl.startsWith('https://');
     Map<String, String> headers = isRemote ? source.effectiveHeaders : const {};
 
+    var targetLavfOpts = '';
     if (isRemote && source.ekey != null && source.ekey!.trim().isNotEmpty) {
       final cipher = Qmc2Cipher.fromEkey(source.ekey!);
       openUrl = await _proxy.register(
@@ -145,10 +144,17 @@ class PrismauraPlayerEngine {
         qmc2Cipher: cipher,
       );
       headers = const {};
+      targetLavfOpts = _httpReconnectLavfOpts;
     } else if (isRemote && source.cek != null && source.cek!.trim().isNotEmpty) {
       final hexKey = CencKey.toHex(source.cek!);
-      await _setMpvProperty(native, 'demuxer-lavf-o', 'decryption_key=$hexKey');
-      _hadCencKey = true;
+      targetLavfOpts = '$_httpReconnectLavfOpts,decryption_key=$hexKey';
+    } else if (isRemote) {
+      targetLavfOpts = _httpReconnectLavfOpts;
+    }
+
+    if (_lastDemuxerLavfOpts != targetLavfOpts) {
+      await _setMpvProperty(native, 'demuxer-lavf-o', targetLavfOpts);
+      _lastDemuxerLavfOpts = targetLavfOpts;
     }
 
     await player.open(

@@ -158,6 +158,10 @@ class _MobileShellState extends ConsumerState<MobileShell>
         unawaited(_resumeAfterInterruption());
       } else if (ref.read(playbackProvider).isPlaying) {
         unawaited(_activateAudioSession());
+      } else {
+        unawaited(
+          ref.read(playbackProvider.notifier).retryPendingNetworkRecovery(),
+        );
       }
     }
   }
@@ -489,63 +493,95 @@ class _MiniTrackPagerState extends ConsumerState<_MiniTrackPager> {
   PageController? _ctrl;
   int _settledPage = _kBase;
   int _syncedIndex = -1;
-  int _syncedQueueLen = 0;
+  String _syncedQueueSig = '';
   bool _programmatic = false;
+  bool _userDragging = false;
+  int _animGen = 0;
 
   int _indexForPage(int page, int queueLen) =>
       ((page - _kBase) % queueLen + queueLen) % queueLen;
 
-  void _ensureController(int currentIndex, int queueLen) {
-    if (queueLen <= 1 || currentIndex < 0) return;
+  String _queueSignature(List<MusicItem> queue) {
+    if (queue.isEmpty) return '';
+    return '${queue.length}|${queue.first.key}|${queue.last.key}';
+  }
+
+  void _syncController(int currentIndex, List<MusicItem> queue) {
+    final queueLen = queue.length;
+    if (queueLen <= 1 || currentIndex < 0 || currentIndex >= queueLen) return;
+    final sig = _queueSignature(queue);
+
     if (_ctrl == null) {
       _settledPage = _kBase + currentIndex;
       _syncedIndex = currentIndex;
-      _syncedQueueLen = queueLen;
+      _syncedQueueSig = sig;
       _ctrl = PageController(initialPage: _settledPage);
       return;
     }
-    if (_syncedQueueLen != queueLen) {
-      _syncedQueueLen = queueLen;
+
+    final queueChanged = _syncedQueueSig != sig;
+    final indexChanged = _syncedIndex != currentIndex;
+
+    if (queueChanged) {
+      _syncedQueueSig = sig;
       _syncedIndex = currentIndex;
-      _settledPage = _kBase + currentIndex;
-      if (_ctrl!.hasClients) {
-        _programmatic = true;
-        _ctrl!.jumpToPage(_settledPage);
-        _programmatic = false;
-      }
+      final targetPage = _kBase + currentIndex;
+      _settledPage = targetPage;
+      _schedulePageMove(targetPage, animate: false);
       return;
     }
-    if (_syncedIndex != currentIndex) {
+
+    if (indexChanged) {
       final oldIdx = _syncedIndex;
       _syncedIndex = currentIndex;
-      // Pick the shortest direction around the ring so external next/prev
-      // animates smoothly in the matching direction.
       var diff = currentIndex - oldIdx;
       if (diff > queueLen ~/ 2) diff -= queueLen;
       if (diff < -(queueLen ~/ 2)) diff += queueLen;
       final targetPage = _settledPage + diff;
       _settledPage = targetPage;
-      if (_ctrl!.hasClients) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || _ctrl == null || !_ctrl!.hasClients) return;
-          final curPage = _ctrl!.page?.round() ?? _settledPage;
-          if (curPage == targetPage) return;
-          _programmatic = true;
-          if ((targetPage - curPage).abs() == 1) {
-            _ctrl!
-                .animateToPage(
-                  targetPage,
-                  duration: const Duration(milliseconds: 260),
-                  curve: Curves.easeOutCubic,
-                )
-                .whenComplete(() => _programmatic = false);
-          } else {
-            _ctrl!.jumpToPage(targetPage);
-            _programmatic = false;
-          }
-        });
+      _schedulePageMove(targetPage, animate: diff.abs() == 1);
+      return;
+    }
+
+    // Drift guard: if PageView ever gets out of sync with currentIndex
+    // (e.g. offstage / background ticker suspension), snap back immediately.
+    if (!_userDragging && !_programmatic && _ctrl!.hasClients) {
+      final curPage = _ctrl!.page?.round();
+      if (curPage != null && _indexForPage(curPage, queueLen) != currentIndex) {
+        final targetPage = _kBase + currentIndex;
+        _settledPage = targetPage;
+        _schedulePageMove(targetPage, animate: false);
       }
     }
+  }
+
+  void _schedulePageMove(int targetPage, {required bool animate}) {
+    final gen = ++_animGen;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || gen != _animGen || _ctrl == null || !_ctrl!.hasClients) {
+        return;
+      }
+      final curPage = _ctrl!.page?.round() ?? _settledPage;
+      if (curPage == targetPage) {
+        _programmatic = false;
+        return;
+      }
+      _programmatic = true;
+      if (animate && (targetPage - curPage).abs() == 1) {
+        _ctrl!
+            .animateToPage(
+              targetPage,
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+          if (_animGen == gen) _programmatic = false;
+        });
+      } else {
+        _ctrl!.jumpToPage(targetPage);
+        if (_animGen == gen) _programmatic = false;
+      }
+    });
   }
 
   @override
@@ -554,25 +590,37 @@ class _MiniTrackPagerState extends ConsumerState<_MiniTrackPager> {
     super.dispose();
   }
 
-  void _onScrollEnd(int queueLen) {
+  void _onScrollEnd(int queueLen, int currentIndex) {
+    _userDragging = false;
     if (_programmatic || _ctrl == null || !_ctrl!.hasClients || queueLen <= 1) {
       return;
     }
     final page = _ctrl!.page?.round();
     if (page == null || page == _settledPage) return;
-    final delta = page - _settledPage;
-    _settledPage = page;
+
     final targetIdx = _indexForPage(page, queueLen);
-    _syncedIndex = targetIdx;
-    HapticFeedback.selectionClick();
-    final notifier = ref.read(playbackProvider.notifier);
-    if (delta == 1) {
-      unawaited(notifier.next());
-    } else if (delta == -1) {
-      unawaited(notifier.previous());
-    } else {
-      unawaited(notifier.selectQueueIndex(targetIdx));
+    if (targetIdx == currentIndex) {
+      _settledPage = page;
+      _syncedIndex = currentIndex;
+      return;
     }
+
+    final pb = ref.read(playbackProvider);
+    final notifier = ref.read(playbackProvider.notifier);
+    HapticFeedback.selectionClick();
+
+    // In repeatOne mode, swiping restarts the single track and snaps the pager back
+    // so the mini player never gets stuck showing an adjacent track's cover/title.
+    if (pb.order == PlaybackOrder.repeatOne) {
+      _schedulePageMove(_settledPage, animate: true);
+      unawaited(notifier.seekAndPlay(Duration.zero));
+      return;
+    }
+
+    // What the user swipes into view is always the exact track that plays.
+    _settledPage = page;
+    _syncedIndex = targetIdx;
+    unawaited(notifier.selectQueueIndex(targetIdx));
   }
 
   Widget _buildTrackRow(
@@ -635,12 +683,16 @@ class _MiniTrackPagerState extends ConsumerState<_MiniTrackPager> {
       return _buildTrackRow(context, p, track, isCurrent: true);
     }
 
-    _ensureController(currentIndex, queue.length);
+    _syncController(currentIndex, queue);
 
-    return NotificationListener<ScrollEndNotification>(
+    return NotificationListener<ScrollNotification>(
       onNotification: (n) {
         if (n.metrics.axis == Axis.horizontal) {
-          _onScrollEnd(queue.length);
+          if (n is ScrollStartNotification && n.dragDetails != null) {
+            _userDragging = true;
+          } else if (n is ScrollEndNotification) {
+            _onScrollEnd(queue.length, currentIndex);
+          }
         }
         return false;
       },

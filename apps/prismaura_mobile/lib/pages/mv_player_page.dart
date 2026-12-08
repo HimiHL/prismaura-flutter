@@ -163,7 +163,37 @@ class _MvPlayerPageState extends ConsumerState<MvPlayerPage> {
                                 ),
                               ],
                             )
-                          : Video(controller: _engine.mvVideoController),
+                          : MaterialVideoControlsTheme(
+                              normal: const MaterialVideoControlsThemeData(
+                                bottomButtonBar: [
+                                  MaterialPositionIndicator(),
+                                  Spacer(),
+                                  MaterialFullscreenButton(
+                                    icon: Icon(
+                                      CupertinoIcons
+                                          .arrow_up_left_arrow_down_right,
+                                      color: Color(0xFFFFFFFF),
+                                      size: 20,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              fullscreen: const MaterialVideoControlsThemeData(
+                                bottomButtonBar: [
+                                  MaterialPositionIndicator(),
+                                  Spacer(),
+                                  MaterialFullscreenButton(
+                                    icon: Icon(
+                                      CupertinoIcons
+                                          .arrow_down_right_arrow_up_left,
+                                      color: Color(0xFFFFFFFF),
+                                      size: 20,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              child: Video(controller: _engine.mvVideoController),
+                            ),
                 ),
               ),
             ],
