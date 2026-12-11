@@ -232,14 +232,25 @@ class PrismauraPlayerEngine {
   Future<void> stop() async => _audioPlayer?.stop();
   Future<void> seek(Duration position) async => _audioPlayer?.seek(position);
 
+  /// Reinitializes libmpv's native audio output (e.g. CoreAudio `ao_audiounit`
+  /// on iOS after an `AVAudioSession` interruption tears down the AudioUnit).
+  Future<void> reloadAudioOutput() async {
+    final platform = _audioPlayer?.platform;
+    try {
+      if (platform is NativePlayer) {
+        await platform.command(['ao-reload']);
+      }
+    } catch (_) {}
+  }
+
   /// Ensures audio output is actually running after an OS audio session
-  /// interruption (e.g. iOS CoreAudio AudioUnit suspension). If `play()` alone
-  /// leaves playback paused, seeks to [position] and issues `play()` again.
+  /// interruption (e.g. iOS CoreAudio AudioUnit suspension). Reloads the native
+  /// audio output, seeks to [position], and issues `play()` so a silently
+  /// stalled `AudioUnit` resumes producing sound.
   Future<bool> ensurePlayingOrKick(Duration position) async {
     final p = _audioPlayer;
     if (p == null) return false;
-    await p.play();
-    if (p.state.playing) return true;
+    await reloadAudioOutput();
     if (position > Duration.zero) {
       await p.seek(position);
     }

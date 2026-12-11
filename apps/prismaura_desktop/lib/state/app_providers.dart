@@ -1357,6 +1357,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     final resumePos = state.position;
     final expectedToken = _playToken;
     final expectedKey = cur.key;
+    await _player.reloadAudioOutput();
     await _player.play();
     _interruptionVerifyTimer = Timer(const Duration(milliseconds: 500), () {
       _interruptionVerifyTimer = null;

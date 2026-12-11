@@ -55,6 +55,7 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
   bool stallNextPlay = false;
   bool failNextKick = false;
   int kickCalls = 0;
+  int reloadAudioOutputCalls = 0;
 
   @override
   Stream<bool> get playingStream => playingCtrl.stream;
@@ -116,6 +117,11 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
     }
     _playing = true;
     playingCtrl.add(true);
+  }
+
+  @override
+  Future<void> reloadAudioOutput() async {
+    reloadAudioOutputCalls++;
   }
 
   @override
@@ -521,8 +527,11 @@ void main() {
           readNotifier: () => container.read(playbackProvider.notifier),
           activateSession: ({required bool reconfigure}) async {
             if (reconfigure) reconfigureCalls++;
+            return true;
           },
+          isOtherAudioPlaying: () async => true,
         );
+        addTearDown(coordinator.dispose);
 
         final notifier = container.read(playbackProvider.notifier);
         await notifier.playQueue([_track('1', 'Call Test Song')]);
@@ -569,7 +578,7 @@ void main() {
     );
 
     testWidgets(
-      'iOS uncooperative app (ended=unknown) resumes on foreground return; becomingNoisy stays paused',
+      'iOS app launch grab (UU Remote style): ended(unknown) auto-reclaims when quiet (even after slow 8s launch); stays paused if other audio is playing',
       (tester) async {
         final container = ProviderContainer(
           overrides: [
@@ -581,19 +590,43 @@ void main() {
         );
         addTearDown(container.dispose);
 
+        var otherAudioPlaying = false;
+        var allowActivate = true;
         final coordinator = MobileAudioInterruptionCoordinator(
           isIOS: true,
           readState: () => container.read(playbackProvider),
           readNotifier: () => container.read(playbackProvider.notifier),
-          activateSession: ({required bool reconfigure}) async {},
+          activateSession: ({required bool reconfigure}) async => allowActivate,
+          isOtherAudioPlaying: () async => otherAudioPlaying,
         );
+        addTearDown(coordinator.dispose);
 
         final notifier = container.read(playbackProvider.notifier);
-        await notifier.playQueue([_track('1', 'Other App Song')]);
+        await notifier.playQueue([_track('1', 'UU Remote Test Song')]);
         await tester.pump();
         expect(container.read(playbackProvider).isPlaying, isTrue);
 
-        // Other app grabs audio and never sends shouldResume=true.
+        // Case 1: App grabs audio on launch, takes 8s to finish init, then
+        // deactivates WITHOUT shouldResume (`ended(unknown)`) -> event-driven
+        // recovery resumes cleanly regardless of launch duration!
+        otherAudioPlaying = false;
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump(const Duration(seconds: 8));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.unknown),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(player.reloadAudioOutputCalls, greaterThanOrEqualTo(1));
+        await tester.pump(const Duration(milliseconds: 600));
+
+        // Case 2: Another app IS actively playing video/call (otherAudioPlaying=true)
+        // when ended(unknown) fires -> must stay paused, and resume on foreground return!
+        otherAudioPlaying = true;
         coordinator.handleInterruption(
           AudioInterruptionEvent(true, AudioInterruptionType.unknown),
         );
@@ -601,17 +634,17 @@ void main() {
         coordinator.handleInterruption(
           AudioInterruptionEvent(false, AudioInterruptionType.unknown),
         );
-        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump(const Duration(milliseconds: 500));
         expect(container.read(playbackProvider).isPlaying, isFalse);
         expect(coordinator.pausedByInterruption, isTrue);
 
-        // Returning to PrismAura foreground resumes playback.
+        otherAudioPlaying = false;
         coordinator.handleAppResumed();
         await tester.pump(const Duration(milliseconds: 200));
         expect(container.read(playbackProvider).isPlaying, isTrue);
         await tester.pump(const Duration(milliseconds: 600));
 
-        // Unplugging headphones (becomingNoisy) must NOT resume on foreground return.
+        // Case 3: Unplugging headphones (becomingNoisy) must NOT auto-resume.
         coordinator.handleBecomingNoisy();
         await tester.pump();
         expect(container.read(playbackProvider).isPlaying, isFalse);

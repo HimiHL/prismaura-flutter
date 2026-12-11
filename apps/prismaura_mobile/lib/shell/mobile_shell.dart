@@ -37,28 +37,43 @@ class MobileAudioInterruptionCoordinator {
     required this.readState,
     required this.readNotifier,
     required this.activateSession,
+    this.isOtherAudioPlaying = _neverOtherAudio,
     this.isMounted = _alwaysMounted,
     this.iosResumeDelay = const Duration(milliseconds: 150),
   });
 
   static bool _alwaysMounted() => true;
+  static Future<bool> _neverOtherAudio() async => false;
 
   final bool isIOS;
   final PlaybackState Function() readState;
   final PlaybackNotifier Function() readNotifier;
-  final Future<void> Function({required bool reconfigure}) activateSession;
+  final Future<bool> Function({required bool reconfigure}) activateSession;
+  final Future<bool> Function() isOtherAudioPlaying;
   final bool Function() isMounted;
   final Duration iosResumeDelay;
 
   bool _pausedByInterruption = false;
   bool _duckedByInterruption = false;
+  bool _resuming = false;
   double? _volumeBeforeDuck;
+  Timer? _endedCheckTimer;
 
   bool get pausedByInterruption => _pausedByInterruption;
   bool get duckedByInterruption => _duckedByInterruption;
 
+  void _cancelEndedCheck() {
+    _endedCheckTimer?.cancel();
+    _endedCheckTimer = null;
+  }
+
+  void dispose() {
+    _cancelEndedCheck();
+  }
+
   void onPlaybackStarted() {
     _pausedByInterruption = false;
+    _cancelEndedCheck();
     unawaited(activateSession(reconfigure: false));
   }
 
@@ -72,23 +87,53 @@ class MobileAudioInterruptionCoordinator {
     }
   }
 
-  Future<void> resumeAfterInterruption() async {
-    if (!isMounted() || !_pausedByInterruption) return;
-    _pausedByInterruption = false;
-    await activateSession(reconfigure: isIOS);
-    if (!isMounted()) return;
-    if (isIOS && iosResumeDelay > Duration.zero) {
-      await Future<void>.delayed(iosResumeDelay);
-      if (!isMounted()) return;
+  Future<bool> resumeAfterInterruption({bool requireQuiet = false}) async {
+    if (!isMounted() || !_pausedByInterruption || _resuming) return false;
+    _resuming = true;
+    try {
+      if (requireQuiet && isIOS && await isOtherAudioPlaying()) {
+        debugPrint(
+          '[PrismAura AudioSession] other audio still playing -> staying paused',
+        );
+        return false;
+      }
+      final activated = await activateSession(reconfigure: isIOS);
+      if (!isMounted() || !_pausedByInterruption) return false;
+      if (!activated) {
+        debugPrint(
+          '[PrismAura AudioSession] setActive(true) rejected -> staying paused',
+        );
+        return false;
+      }
+      if (requireQuiet && isIOS && await isOtherAudioPlaying()) {
+        debugPrint(
+          '[PrismAura AudioSession] other audio resumed during activation -> staying paused',
+        );
+        return false;
+      }
+      _pausedByInterruption = false;
+      _cancelEndedCheck();
+      if (isIOS && iosResumeDelay > Duration.zero) {
+        await Future<void>.delayed(iosResumeDelay);
+        if (!isMounted()) return false;
+      }
+      debugPrint('[PrismAura AudioSession] resuming playback after interruption');
+      await readNotifier().resumeFromInterruption();
+      return true;
+    } finally {
+      _resuming = false;
     }
-    await readNotifier().resumeFromInterruption();
   }
 
   void handleInterruption(AudioInterruptionEvent event) {
     if (!isMounted()) return;
     final pb = readState();
     final isActivePlayback = pb.isPlaying || pb.isBuffering;
+    debugPrint(
+      '[PrismAura AudioSession] interruption begin=${event.begin} type=${event.type} active=$isActivePlayback pausedByInt=$_pausedByInterruption',
+    );
     if (event.begin) {
+      _cancelEndedCheck();
       switch (event.type) {
         case AudioInterruptionType.duck:
           if (pb.isPlaying && !_duckedByInterruption) {
@@ -117,13 +162,23 @@ class MobileAudioInterruptionCoordinator {
           restoreDuckVolume();
         case AudioInterruptionType.pause:
           restoreDuckVolume();
+          _cancelEndedCheck();
           unawaited(resumeAfterInterruption());
         case AudioInterruptionType.unknown:
           restoreDuckVolume();
-          // On iOS, `.ended` with `shouldResume == false` (e.g. another app took
-          // audio without cleanly releasing) stays paused in background, while
-          // keeping `_pausedByInterruption = true` so returning to PrismAura
-          // foreground can resume automatically.
+          if (isIOS && _pausedByInterruption) {
+            // Event-driven recovery: many iOS apps (e.g. remote desktop, games,
+            // splash ads) deactivate AVAudioSession without passing
+            // `.notifyOthersOnDeactivation`, so iOS still wakes us with `.ended`
+            // but `shouldResume == false` (`unknown`). Verify no other audio is
+            // playing and reclaim playback.
+            _cancelEndedCheck();
+            _endedCheckTimer = Timer(const Duration(milliseconds: 250), () {
+              _endedCheckTimer = null;
+              if (!isMounted() || !_pausedByInterruption) return;
+              unawaited(resumeAfterInterruption(requireQuiet: true));
+            });
+          }
       }
     }
   }
@@ -131,6 +186,7 @@ class MobileAudioInterruptionCoordinator {
   void handleBecomingNoisy() {
     if (!isMounted()) return;
     _pausedByInterruption = false;
+    _cancelEndedCheck();
     final pb = readState();
     if (pb.isPlaying || pb.isBuffering) {
       unawaited(readNotifier().pause());
@@ -140,10 +196,11 @@ class MobileAudioInterruptionCoordinator {
   Future<void> handleMediaServicesReset() async {
     if (!isMounted()) return;
     final shouldResume = _pausedByInterruption || readState().isPlaying;
-    await activateSession(reconfigure: true);
-    if (!isMounted()) return;
+    final ok = await activateSession(reconfigure: true);
+    if (!isMounted() || !ok) return;
     if (shouldResume) {
       _pausedByInterruption = false;
+      _cancelEndedCheck();
       if (isIOS && iosResumeDelay > Duration.zero) {
         await Future<void>.delayed(iosResumeDelay);
         if (!isMounted()) return;
@@ -197,11 +254,13 @@ class _MobileShellState extends ConsumerState<MobileShell>
   @override
   void initState() {
     super.initState();
+    final isIOS = !kIsWeb && Platform.isIOS;
     _audioCoordinator = MobileAudioInterruptionCoordinator(
-      isIOS: !kIsWeb && Platform.isIOS,
+      isIOS: isIOS,
       readState: () => ref.read(playbackProvider),
       readNotifier: () => ref.read(playbackProvider.notifier),
       activateSession: _activateAudioSession,
+      isOtherAudioPlaying: _checkOtherAudioPlaying,
       isMounted: () => mounted,
     );
     WidgetsBinding.instance.addObserver(this);
@@ -219,15 +278,26 @@ class _MobileShellState extends ConsumerState<MobileShell>
     });
   }
 
-  Future<void> _activateAudioSession({bool reconfigure = false}) async {
+  Future<bool> _checkOtherAudioPlaying() async {
+    if (kIsWeb || !Platform.isIOS) return false;
+    try {
+      return await AVAudioSession().isOtherAudioPlaying;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _activateAudioSession({bool reconfigure = false}) async {
     try {
       final session = _audioSession ?? await AudioSession.instance;
       _audioSession = session;
       if (reconfigure) {
         await session.configure(const AudioSessionConfiguration.music());
       }
-      await session.setActive(true);
-    } catch (_) {}
+      return await session.setActive(true);
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _bindAudioSession() async {
@@ -263,6 +333,7 @@ class _MobileShellState extends ConsumerState<MobileShell>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _audioCoordinator.dispose();
     final notifier = _playbackNotifier;
     if (notifier != null) {
       PrismMediaSessionHandler.instance?.detach(notifier);
