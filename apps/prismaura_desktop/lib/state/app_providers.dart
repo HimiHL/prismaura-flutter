@@ -286,10 +286,11 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
     String? subscriptionId,
     bool manageBusy = true,
     bool Function()? isCancelled,
+    PluginMeta? precomputedMeta,
   }) async {
     if (manageBusy) state = state.copyWith(busy: true);
     try {
-      final meta = await _manager.describeSource(sourceCode);
+      final meta = precomputedMeta ?? await _manager.describeSource(sourceCode);
       if (isCancelled?.call() == true) {
         throw StateError('同步已取消');
       }
@@ -353,6 +354,7 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
         subscriptionId: subscriptionId,
         manageBusy: false,
         isCancelled: isCancelled,
+        precomputedMeta: fetched.meta,
       );
     } finally {
       if (manageBusy) state = state.copyWith(busy: false);
@@ -400,37 +402,66 @@ class PluginsNotifier extends StateNotifier<PluginsState> {
 
       var ok = 0;
       var fail = 0;
+      var completed = 0;
       final failures = <({String name, String error})>[];
-      for (var i = 0; i < entries.length; i++) {
-        if (cancelled()) break;
-        final entry = entries[i];
-        final label = entry.name.trim().isNotEmpty
-            ? entry.name.trim()
-            : (Uri.tryParse(entry.url)?.pathSegments.lastOrNull ?? entry.url);
-        progress = progress.copyWith(currentName: label);
-        state = state.copyWith(syncProgress: progress);
-        try {
-          await installFromUrl(
-            entry.url,
-            subscriptionId: subId,
-            manageBusy: false,
-            isCancelled: cancelled,
-          );
-          if (cancelled()) break;
-          ok++;
-        } catch (e) {
-          if (cancelled()) break;
-          fail++;
-          failures.add((name: label, error: '$e'));
-        }
+      var nextIndex = 0;
+      final activeLabels = <String>[];
+      const maxConcurrency = 5;
+      final workerCount = min(maxConcurrency, entries.length);
+
+      void emitProgress() {
+        if (cancelled()) return;
+        final currentLabel = activeLabels.isEmpty
+            ? ''
+            : activeLabels.length == 1
+                ? activeLabels.first
+                : '${activeLabels.first} 等 ${activeLabels.length} 项';
         progress = progress.copyWith(
-          completed: i + 1,
+          currentName: currentLabel,
+          completed: completed,
           succeeded: ok,
           failed: fail,
           failures: List.unmodifiable(failures),
         );
         state = state.copyWith(syncProgress: progress);
       }
+
+      Future<void> worker() async {
+        while (!cancelled()) {
+          final i = nextIndex++;
+          if (i >= entries.length) break;
+          final entry = entries[i];
+          final label = entry.name.trim().isNotEmpty
+              ? entry.name.trim()
+              : (Uri.tryParse(entry.url)?.pathSegments.lastOrNull ?? entry.url);
+          activeLabels.add(label);
+          emitProgress();
+          try {
+            await installFromUrl(
+              entry.url,
+              subscriptionId: subId,
+              manageBusy: false,
+              isCancelled: cancelled,
+            );
+            if (!cancelled()) ok++;
+          } catch (e) {
+            if (!cancelled()) {
+              fail++;
+              failures.add((name: label, error: '$e'));
+            }
+          } finally {
+            activeLabels.remove(label);
+            if (!cancelled()) {
+              completed++;
+              emitProgress();
+            }
+          }
+        }
+      }
+
+      await Future.wait([
+        for (var w = 0; w < workerCount; w++) worker(),
+      ]);
       if (cancelled()) {
         return (succeeded: ok, failed: fail);
       }
@@ -794,11 +825,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   Timer? _diskCacheTimer;
   bool _playingFromDiskCache = false;
   Timer? _networkRecoveryTimer;
+  Timer? _bufferingStallTimer;
+  Timer? _interruptionVerifyTimer;
+  Duration _bufferingStallStartPos = Duration.zero;
   bool _pendingNetworkRecovery = false;
   String? _networkRecoveryTrackKey;
   Duration _networkRecoveryPos = Duration.zero;
   int _networkRecoveryAttempts = 0;
   static const List<int> _networkBackoffSeconds = [3, 6, 12, 20];
+  static const Duration _bufferingStallTimeout = Duration(seconds: 10);
 
   PrismauraPlayerEngine get _player => _ref.read(playerEngineProvider);
   PluginManager get _manager => _ref.read(pluginManagerProvider);
@@ -848,6 +883,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       final stoppedNaturally = _wasPlaying && !playing && !_userPaused;
       _wasPlaying = playing;
+      if (playing) {
+        _cancelBufferingStallWatchdog();
+      }
       state = state.copyWith(
         isPlaying: playing,
         isBuffering: playing ? false : state.isBuffering,
@@ -867,6 +905,11 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         return;
       }
       state = state.copyWith(isBuffering: buffering);
+      if (buffering) {
+        _armBufferingStallWatchdog();
+      } else {
+        _cancelBufferingStallWatchdog();
+      }
     }));
     _subs.add(_player.positionStream.listen((pos) {
       if (_switching) return;
@@ -889,6 +932,11 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           _lastPreEofRefreshToken != _playToken) {
         _lastPreEofRefreshToken = _playToken;
         unawaited(_refreshImmediateNextIfStale(_playToken));
+      }
+
+      if (_bufferingStallTimer != null &&
+          (pos - _bufferingStallStartPos).abs() >= const Duration(seconds: 1)) {
+        _cancelBufferingStallWatchdog();
       }
 
       // Throttle UI state updates to ~4Hz (250ms) to keep CPU flat & near-0%
@@ -1118,6 +1166,47 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     await _playCurrent();
   }
 
+  /// Arms a 10s watchdog whenever a remote stream enters buffering so silent
+  /// TCP blackholes (e.g. iOS 3s dead-zone / Wi-Fi->5G handoff where neither
+  /// `error` nor `completed` fires) automatically trigger breakpoint recovery.
+  void _armBufferingStallWatchdog() {
+    if (_playingFromDiskCache ||
+        _userPaused ||
+        _switching ||
+        !_hasOpenedCurrentTrack) {
+      return;
+    }
+    if (_bufferingStallTimer != null) return;
+    final expectedToken = _playToken;
+    final expectedKey = _queue.currentTrack?.key;
+    if (expectedKey == null) return;
+    _bufferingStallStartPos = state.position;
+    _bufferingStallTimer = Timer(_bufferingStallTimeout, () {
+      _bufferingStallTimer = null;
+      if (_userPaused || _switching || _playingFromDiskCache) return;
+      if (_playToken != expectedToken) return;
+      if (_queue.currentTrack?.key != expectedKey) return;
+      if (!state.isBuffering) return;
+      if ((state.position - _bufferingStallStartPos).abs() >=
+          const Duration(seconds: 1)) {
+        return;
+      }
+      debugPrint(
+        '[PrismAura Playback] buffering stalled for ${_bufferingStallTimeout.inSeconds}s at ${state.position.inSeconds}s -> forcing network recovery',
+      );
+      unawaited(_playCurrent(
+        forceRefresh: true,
+        resumePos: state.position,
+        isNetworkRetry: true,
+      ));
+    });
+  }
+
+  void _cancelBufferingStallWatchdog() {
+    _bufferingStallTimer?.cancel();
+    _bufferingStallTimer = null;
+  }
+
   /// Clears any pending weak-network auto-recovery timer/state.
   void _clearNetworkRecovery({bool resetAttempts = true}) {
     _networkRecoveryTimer?.cancel();
@@ -1201,10 +1290,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
   Future<void> togglePlayPause() async {
     if (_queue.currentTrack == null) return;
+    _interruptionVerifyTimer?.cancel();
+    _interruptionVerifyTimer = null;
     if (_switching) {
       // Mid-resolve: toggle intended play/pause state so completion honors user's choice.
       _userPaused = !_userPaused;
-      if (_userPaused) _clearNetworkRecovery(resetAttempts: true);
+      if (_userPaused) {
+        _clearNetworkRecovery(resetAttempts: true);
+        _cancelBufferingStallWatchdog();
+      }
       state = state.copyWith(isPlaying: !_userPaused);
       return;
     }
@@ -1215,6 +1309,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       _userPaused = state.isPlaying;
       if (_userPaused) {
         _clearNetworkRecovery(resetAttempts: true);
+        _cancelBufferingStallWatchdog();
         _saveSnapshot();
       }
       await _player.playOrPause();
@@ -1222,18 +1317,75 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   }
 
   /// Explicitly pauses playback (safe and idempotent even mid-track-switch or
-  /// while buffering/opening a new track, e.g. when a sleep timer fires).
+  /// while buffering/opening a new track, e.g. when a sleep timer or OS audio
+  /// interruption fires).
   Future<void> pause() async {
     _userPaused = true;
+    _interruptionVerifyTimer?.cancel();
+    _interruptionVerifyTimer = null;
     _clearNetworkRecovery(resetAttempts: true);
+    _cancelBufferingStallWatchdog();
     if (state.isPlaying) {
       state = state.copyWith(isPlaying: false);
+      _saveSnapshot();
     }
     if (_switching) {
       // Mid-resolve: _resolveCurrent will open with autoPlay: false.
       return;
     }
     await _player.pause();
+  }
+
+  /// Idempotently resumes playback after an OS audio session interruption
+  /// (phone call, Siri, or another app grabbing audio). Verifies after 500ms
+  /// that the native AudioUnit actually resumed; if stalled, kicks it via
+  /// `ensurePlayingOrKick` and falls back to reopening at the breakpoint.
+  Future<void> resumeFromInterruption() async {
+    final cur = _queue.currentTrack;
+    if (cur == null) return;
+    _interruptionVerifyTimer?.cancel();
+    _interruptionVerifyTimer = null;
+    _userPaused = false;
+    if (_switching) {
+      state = state.copyWith(isPlaying: true);
+      return;
+    }
+    if (!_hasOpenedCurrentTrack) {
+      await _playCurrent(resumePos: state.position);
+      return;
+    }
+    final resumePos = state.position;
+    final expectedToken = _playToken;
+    final expectedKey = cur.key;
+    await _player.play();
+    _interruptionVerifyTimer = Timer(const Duration(milliseconds: 500), () {
+      _interruptionVerifyTimer = null;
+      if (_userPaused || _switching) return;
+      if (_playToken != expectedToken ||
+          _queue.currentTrack?.key != expectedKey) {
+        return;
+      }
+      if (state.isPlaying && _player.isPlaying) return;
+      debugPrint(
+        '[PrismAura Playback] post-interruption play() stalled -> kicking AudioUnit at ${resumePos.inSeconds}s',
+      );
+      unawaited(() async {
+        final ok = await _player.ensurePlayingOrKick(resumePos);
+        if (ok || _userPaused || _switching || _playToken != expectedToken) {
+          return;
+        }
+        if (!state.isPlaying && !_player.isPlaying) {
+          debugPrint(
+            '[PrismAura Playback] AudioUnit kick did not resume -> reopening track at ${resumePos.inSeconds}s',
+          );
+          await _playCurrent(
+            forceRefresh: true,
+            resumePos: resumePos,
+            isNetworkRetry: true,
+          );
+        }
+      }());
+    });
   }
 
   Future<void> seek(Duration pos) async {
@@ -1315,6 +1467,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _diskCacheTimer?.cancel();
     _diskCacheTimer = null;
     _diskCache.cancelActiveDownload();
+    _interruptionVerifyTimer?.cancel();
+    _interruptionVerifyTimer = null;
+    _cancelBufferingStallWatchdog();
     _clearNetworkRecovery(resetAttempts: !isNetworkRetry);
     _playingFromDiskCache = false;
     _pendingForceRefresh = forceRefresh;
@@ -1496,10 +1651,6 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         preferredQuality,
         forceRefresh: forceRefresh,
       );
-      if (token != _playToken) return;
-
-      // Bounded automatic source recovery across up to 2 other enabled plugins (10s max).
-      source ??= await _trySourceRecovery(track, preferredQuality);
 
       if (token != _playToken) return;
       _ref.read(libraryProvider.notifier).recordHistory(track);
@@ -1634,47 +1785,6 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       } catch (e) {
         debugPrint('[PrismAura Playback] LX "${lx.platform}" failed: $e');
       }
-    }
-    return null;
-  }
-
-  Future<MediaSource?> _trySourceRecovery(
-    MusicItem original,
-    String preferredQuality,
-  ) async {
-    final others = _ref
-        .read(pluginsProvider)
-        .enabledPlugins
-        .where((p) =>
-            p.id != original.pluginId &&
-            p.meta.supportsSearchType('music') &&
-            p.meta.capabilities.media)
-        .take(2)
-        .toList();
-    if (others.isEmpty) return null;
-
-    final query = '${original.title} ${original.artist}'.trim();
-    final deadline = DateTime.now().add(const Duration(seconds: 10));
-    for (final alt in others) {
-      if (DateTime.now().isAfter(deadline)) break;
-      try {
-        final searchRes = await _manager
-            .search(alt, query: query, type: 'music')
-            .timeout(const Duration(seconds: 5));
-        final candidate = searchRes.data.whereType<MusicItem>().firstOrNull;
-        if (candidate == null) continue;
-        final src = await _manager
-            .getMediaSource(
-              alt,
-              candidate,
-              preferredQuality: preferredQuality,
-            )
-            .timeout(const Duration(seconds: 5));
-        if (src != null && src.url.isNotEmpty) {
-          debugPrint('[PrismAura Playback] recovered via ${alt.platform}');
-          return src;
-        }
-      } catch (_) {}
     }
     return null;
   }
@@ -2015,6 +2125,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   void dispose() {
     _diskCacheTimer?.cancel();
     _networkRecoveryTimer?.cancel();
+    _bufferingStallTimer?.cancel();
+    _interruptionVerifyTimer?.cancel();
     _cachedDiskCache?.cancelActiveDownload();
     for (final s in _subs) {
       s.cancel();

@@ -51,6 +51,23 @@ android {
             }
         }
     }
+
+    packaging {
+        jniLibs {
+            // Store native libraries compressed. Uncompressed .so files are what
+            // pushed the universal release APK past 100MB.
+            useLegacyPackaging = true
+        }
+    }
+}
+
+// Flutter's plugin sets abiFilters to every ABI before this file's android
+// block runs. Drop the emulator ABI from release only, so debug/profile can
+// still run on an x86_64 emulator.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.jniLibs.excludes.add("lib/x86_64/**")
+    }
 }
 
 kotlin {

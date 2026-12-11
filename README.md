@@ -70,7 +70,7 @@ cd ../prismaura_desktop && flutter test
 # 移动端
 cd apps/prismaura_mobile
 flutter run                     # 运行到已连接的 Android / iOS 设备
-flutter build apk --release     # 构建 Android Release APK
+flutter build apk --release --target-platform android-arm,android-arm64  # 构建 Android Release APK（真机 ARM）
 
 # 桌面端
 cd apps/prismaura_desktop

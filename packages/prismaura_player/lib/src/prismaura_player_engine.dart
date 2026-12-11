@@ -41,7 +41,7 @@ class PrismauraPlayerEngine {
   bool _repeatOne = false;
 
   static const String _httpReconnectLavfOpts =
-      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5';
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,rw_timeout=8000000';
 
   Player _ensureAudioPlayer() {
     if (_audioPlayer != null) return _audioPlayer!;
@@ -50,14 +50,15 @@ class PrismauraPlayerEngine {
       configuration: const PlayerConfiguration(
         title: 'PrismAura',
         osc: false,
-        bufferSize: 12 * 1024 * 1024,
+        bufferSize: 20 * 1024 * 1024,
       ),
     );
     _audioPlayer = p;
     p.setVolume(_cachedVolume);
     p.setPlaylistMode(_repeatOne ? PlaylistMode.single : PlaylistMode.none);
-    // Cap libmpv read-ahead strictly to ~30s ahead (12 MiB max, 8 MiB back-buffer)
-    // to save bandwidth and RAM instead of downloading the entire track eagerly.
+    // Cap libmpv read-ahead to ~60s ahead (20 MiB max, 12 MiB back-buffer)
+    // so short 3-15s dead zones (elevators/subways/Wi-Fi->5G handoff) play
+    // smoothly from RAM without stalling even for lossless FLAC streams.
     unawaited(_configureReadAheadCache(p.platform));
     _audioSubs.addAll([
       p.stream.playing.listen(_playingCtrl.add),
@@ -231,6 +232,21 @@ class PrismauraPlayerEngine {
   Future<void> stop() async => _audioPlayer?.stop();
   Future<void> seek(Duration position) async => _audioPlayer?.seek(position);
 
+  /// Ensures audio output is actually running after an OS audio session
+  /// interruption (e.g. iOS CoreAudio AudioUnit suspension). If `play()` alone
+  /// leaves playback paused, seeks to [position] and issues `play()` again.
+  Future<bool> ensurePlayingOrKick(Duration position) async {
+    final p = _audioPlayer;
+    if (p == null) return false;
+    await p.play();
+    if (p.state.playing) return true;
+    if (position > Duration.zero) {
+      await p.seek(position);
+    }
+    await p.play();
+    return p.state.playing;
+  }
+
   Future<void> setVolume(double volume) async {
     _cachedVolume = volume.clamp(0, 100);
     _volumeCtrl.add(_cachedVolume);
@@ -249,9 +265,9 @@ class PrismauraPlayerEngine {
     await _setMpvProperty(platform, 'cache', 'yes');
     await _setMpvProperty(platform, 'cache-pause-initial', 'no');
     await _setMpvProperty(platform, 'cache-pause-wait', '0.2');
-    await _setMpvProperty(platform, 'cache-secs', '30');
-    await _setMpvProperty(platform, 'demuxer-readahead-secs', '30');
-    await _setMpvProperty(platform, 'demuxer-max-bytes', '12582912');
+    await _setMpvProperty(platform, 'cache-secs', '60');
+    await _setMpvProperty(platform, 'demuxer-readahead-secs', '60');
+    await _setMpvProperty(platform, 'demuxer-max-bytes', '20971520');
     await _setMpvProperty(platform, 'demuxer-max-back-bytes', '12582912');
   }
 

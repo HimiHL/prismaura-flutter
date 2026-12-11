@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
@@ -21,6 +23,148 @@ import '../widgets/artwork_image.dart';
 import '../widgets/prism_ui.dart';
 import 'prism_tab_bar.dart';
 
+/// Coordinates OS audio session interruptions (phone calls, Siri, other apps),
+/// route changes (unplugging headphones), iOS media service resets, and
+/// foreground return recovery.
+///
+/// Key iOS subtlety: `AVAudioSessionInterruptionType.began` does not distinguish
+/// transient vs permanent interruptions, so `audio_session` ALWAYS emits
+/// `AudioInterruptionEvent(true, AudioInterruptionType.unknown)` on iOS when an
+/// interruption starts, and only maps `shouldResume` to `pause` on `.ended`.
+class MobileAudioInterruptionCoordinator {
+  MobileAudioInterruptionCoordinator({
+    required this.isIOS,
+    required this.readState,
+    required this.readNotifier,
+    required this.activateSession,
+    this.isMounted = _alwaysMounted,
+    this.iosResumeDelay = const Duration(milliseconds: 150),
+  });
+
+  static bool _alwaysMounted() => true;
+
+  final bool isIOS;
+  final PlaybackState Function() readState;
+  final PlaybackNotifier Function() readNotifier;
+  final Future<void> Function({required bool reconfigure}) activateSession;
+  final bool Function() isMounted;
+  final Duration iosResumeDelay;
+
+  bool _pausedByInterruption = false;
+  bool _duckedByInterruption = false;
+  double? _volumeBeforeDuck;
+
+  bool get pausedByInterruption => _pausedByInterruption;
+  bool get duckedByInterruption => _duckedByInterruption;
+
+  void onPlaybackStarted() {
+    _pausedByInterruption = false;
+    unawaited(activateSession(reconfigure: false));
+  }
+
+  void restoreDuckVolume() {
+    if (!_duckedByInterruption) return;
+    _duckedByInterruption = false;
+    final prev = _volumeBeforeDuck;
+    _volumeBeforeDuck = null;
+    if (prev != null && isMounted()) {
+      unawaited(readNotifier().setVolume(prev));
+    }
+  }
+
+  Future<void> resumeAfterInterruption() async {
+    if (!isMounted() || !_pausedByInterruption) return;
+    _pausedByInterruption = false;
+    await activateSession(reconfigure: isIOS);
+    if (!isMounted()) return;
+    if (isIOS && iosResumeDelay > Duration.zero) {
+      await Future<void>.delayed(iosResumeDelay);
+      if (!isMounted()) return;
+    }
+    await readNotifier().resumeFromInterruption();
+  }
+
+  void handleInterruption(AudioInterruptionEvent event) {
+    if (!isMounted()) return;
+    final pb = readState();
+    final isActivePlayback = pb.isPlaying || pb.isBuffering;
+    if (event.begin) {
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          if (pb.isPlaying && !_duckedByInterruption) {
+            _duckedByInterruption = true;
+            _volumeBeforeDuck = pb.volume;
+            final ducked = (pb.volume * 0.25).clamp(5.0, pb.volume);
+            unawaited(readNotifier().setVolume(ducked));
+          }
+        case AudioInterruptionType.pause:
+          if (isActivePlayback) {
+            _pausedByInterruption = true;
+            unawaited(readNotifier().pause());
+          }
+        case AudioInterruptionType.unknown:
+          if (isActivePlayback) {
+            // On iOS, AVAudioSessionInterruptionType.began ALWAYS emits `unknown`
+            // (it only sends `shouldResume` on `.ended`). On Android, `unknown`
+            // corresponds to permanent AUDIOFOCUS_LOSS.
+            _pausedByInterruption = isIOS;
+            unawaited(readNotifier().pause());
+          }
+      }
+    } else {
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          restoreDuckVolume();
+        case AudioInterruptionType.pause:
+          restoreDuckVolume();
+          unawaited(resumeAfterInterruption());
+        case AudioInterruptionType.unknown:
+          restoreDuckVolume();
+          // On iOS, `.ended` with `shouldResume == false` (e.g. another app took
+          // audio without cleanly releasing) stays paused in background, while
+          // keeping `_pausedByInterruption = true` so returning to PrismAura
+          // foreground can resume automatically.
+      }
+    }
+  }
+
+  void handleBecomingNoisy() {
+    if (!isMounted()) return;
+    _pausedByInterruption = false;
+    final pb = readState();
+    if (pb.isPlaying || pb.isBuffering) {
+      unawaited(readNotifier().pause());
+    }
+  }
+
+  Future<void> handleMediaServicesReset() async {
+    if (!isMounted()) return;
+    final shouldResume = _pausedByInterruption || readState().isPlaying;
+    await activateSession(reconfigure: true);
+    if (!isMounted()) return;
+    if (shouldResume) {
+      _pausedByInterruption = false;
+      if (isIOS && iosResumeDelay > Duration.zero) {
+        await Future<void>.delayed(iosResumeDelay);
+        if (!isMounted()) return;
+      }
+      await readNotifier().resumeFromInterruption();
+    }
+  }
+
+  void handleAppResumed() {
+    if (!isMounted()) return;
+    restoreDuckVolume();
+    if (_pausedByInterruption) {
+      unawaited(resumeAfterInterruption());
+    } else if (readState().isPlaying) {
+      unawaited(activateSession(reconfigure: isIOS));
+    } else {
+      unawaited(readNotifier().retryPendingNetworkRecovery());
+    }
+  }
+}
+
 class MobileShell extends ConsumerStatefulWidget {
   const MobileShell({super.key});
 
@@ -34,11 +178,10 @@ class _MobileShellState extends ConsumerState<MobileShell>
   bool _showQueue = false;
   double _chrome = 128;
   AudioSession? _audioSession;
-  bool _pausedByInterruption = false;
-  bool _duckedByInterruption = false;
-  double? _volumeBeforeDuck;
+  late final MobileAudioInterruptionCoordinator _audioCoordinator;
   StreamSubscription<AudioInterruptionEvent>? _interruptions;
   StreamSubscription<void>? _noisySub;
+  StreamSubscription<void>? _mediaServicesResetSub;
   PlaybackNotifier? _playbackNotifier;
 
   final _navKeys = List.generate(5, (_) => GlobalKey<NavigatorState>());
@@ -54,6 +197,13 @@ class _MobileShellState extends ConsumerState<MobileShell>
   @override
   void initState() {
     super.initState();
+    _audioCoordinator = MobileAudioInterruptionCoordinator(
+      isIOS: !kIsWeb && Platform.isIOS,
+      readState: () => ref.read(playbackProvider),
+      readNotifier: () => ref.read(playbackProvider.notifier),
+      activateSession: _activateAudioSession,
+      isMounted: () => mounted,
+    );
     WidgetsBinding.instance.addObserver(this);
     unawaited(_bindAudioSession());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -69,32 +219,15 @@ class _MobileShellState extends ConsumerState<MobileShell>
     });
   }
 
-  Future<void> _activateAudioSession() async {
+  Future<void> _activateAudioSession({bool reconfigure = false}) async {
     try {
       final session = _audioSession ?? await AudioSession.instance;
       _audioSession = session;
+      if (reconfigure) {
+        await session.configure(const AudioSessionConfiguration.music());
+      }
       await session.setActive(true);
     } catch (_) {}
-  }
-
-  Future<void> _resumeAfterInterruption() async {
-    if (!mounted || !_pausedByInterruption) return;
-    _pausedByInterruption = false;
-    await _activateAudioSession();
-    if (!mounted) return;
-    if (!ref.read(playbackProvider).isPlaying) {
-      await ref.read(playbackProvider.notifier).togglePlayPause();
-    }
-  }
-
-  void _restoreDuckVolume() {
-    if (!_duckedByInterruption) return;
-    _duckedByInterruption = false;
-    final prev = _volumeBeforeDuck;
-    _volumeBeforeDuck = null;
-    if (prev != null && mounted) {
-      unawaited(ref.read(playbackProvider.notifier).setVolume(prev));
-    }
   }
 
   Future<void> _bindAudioSession() async {
@@ -105,64 +238,25 @@ class _MobileShellState extends ConsumerState<MobileShell>
       if (mounted && ref.read(playbackProvider).isPlaying) {
         await session.setActive(true);
       }
-      _interruptions = session.interruptionEventStream.listen((event) {
-        if (!mounted) return;
-        final pb = ref.read(playbackProvider);
-        if (event.begin) {
-          switch (event.type) {
-            case AudioInterruptionType.duck:
-              if (pb.isPlaying && !_duckedByInterruption) {
-                _duckedByInterruption = true;
-                _volumeBeforeDuck = pb.volume;
-                final ducked = (pb.volume * 0.25).clamp(5.0, pb.volume);
-                unawaited(ref.read(playbackProvider.notifier).setVolume(ducked));
-              }
-            case AudioInterruptionType.pause:
-              if (pb.isPlaying) {
-                _pausedByInterruption = true;
-                unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
-              }
-            case AudioInterruptionType.unknown:
-              if (pb.isPlaying) {
-                _pausedByInterruption = false;
-                unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
-              }
-          }
-        } else {
-          switch (event.type) {
-            case AudioInterruptionType.duck:
-              _restoreDuckVolume();
-            case AudioInterruptionType.pause:
-              _restoreDuckVolume();
-              unawaited(_resumeAfterInterruption());
-            case AudioInterruptionType.unknown:
-              _restoreDuckVolume();
-          }
-        }
-      });
+      _interruptions = session.interruptionEventStream.listen(
+        _audioCoordinator.handleInterruption,
+      );
       _noisySub = session.becomingNoisyEventStream.listen((_) {
-        if (!mounted) return;
-        _pausedByInterruption = false;
-        if (ref.read(playbackProvider).isPlaying) {
-          unawaited(ref.read(playbackProvider.notifier).togglePlayPause());
-        }
+        _audioCoordinator.handleBecomingNoisy();
       });
+      if (!kIsWeb && Platform.isIOS) {
+        _mediaServicesResetSub =
+            AVAudioSession().mediaServicesWereResetStream.listen((_) {
+          unawaited(_audioCoordinator.handleMediaServicesReset());
+        });
+      }
     } catch (_) {}
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _restoreDuckVolume();
-      if (_pausedByInterruption) {
-        unawaited(_resumeAfterInterruption());
-      } else if (ref.read(playbackProvider).isPlaying) {
-        unawaited(_activateAudioSession());
-      } else {
-        unawaited(
-          ref.read(playbackProvider.notifier).retryPendingNetworkRecovery(),
-        );
-      }
+      _audioCoordinator.handleAppResumed();
     }
   }
 
@@ -175,6 +269,7 @@ class _MobileShellState extends ConsumerState<MobileShell>
     }
     unawaited(_interruptions?.cancel());
     unawaited(_noisySub?.cancel());
+    unawaited(_mediaServicesResetSub?.cancel());
     super.dispose();
   }
 
@@ -182,9 +277,8 @@ class _MobileShellState extends ConsumerState<MobileShell>
   Widget build(BuildContext context) {
     ref.listen<bool>(playbackProvider.select((s) => s.isPlaying), (prev, next) {
       if (next && prev != true) {
-        _pausedByInterruption = false;
         ArtworkDiskCache.instance.setAudioPriorityBusy(false);
-        unawaited(_activateAudioSession());
+        _audioCoordinator.onPlaybackStarted();
       }
     });
     ref.listen<bool>(playbackProvider.select((s) => s.isBuffering), (_, next) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -51,6 +52,9 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
   final Duration _dur = Duration.zero;
   double _vol = 85;
   bool failNextPlay = false;
+  bool stallNextPlay = false;
+  bool failNextKick = false;
+  int kickCalls = 0;
 
   @override
   Stream<bool> get playingStream => playingCtrl.stream;
@@ -106,8 +110,25 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
 
   @override
   Future<void> play() async {
+    if (stallNextPlay) {
+      stallNextPlay = false;
+      return;
+    }
     _playing = true;
     playingCtrl.add(true);
+  }
+
+  @override
+  Future<bool> ensurePlayingOrKick(Duration position) async {
+    kickCalls++;
+    if (failNextKick) {
+      failNextKick = false;
+      return false;
+    }
+    _pos = position;
+    _playing = true;
+    playingCtrl.add(true);
+    return true;
   }
 
   @override
@@ -409,6 +430,235 @@ void main() {
 
         expect(container.read(playbackProvider).isPlaying, isTrue);
         expect(container.read(playbackProvider).errorMessage, isNull);
+      },
+    );
+
+    testWidgets(
+      'buffering-stall watchdog triggers breakpoint recovery after 10s without error or EOF',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('1', 'Tunnel Song')]);
+        await tester.pump();
+        expect(player.openedSources.length, 1);
+
+        // Move past the 700ms stale-position guard and advance to 45s.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 750)),
+        );
+        player.durationCtrl.add(const Duration(seconds: 240));
+        player.positionCtrl.add(const Duration(seconds: 45));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(container.read(playbackProvider).position.inSeconds, 45);
+
+        // Simulate silent TCP blackhole: buffering=true, no error, no EOF, no progress.
+        player.bufferingCtrl.add(true);
+        await tester.pump();
+        expect(container.read(playbackProvider).isBuffering, isTrue);
+
+        // After 9s still waiting; at 10s watchdog forces breakpoint recovery at 45s.
+        await tester.pump(const Duration(seconds: 9));
+        expect(player.openedSources.length, 1);
+
+        await tester.pump(const Duration(seconds: 2));
+        expect(player.openedSources.length, 2);
+        expect(player.openedSources.last.startPosition, const Duration(seconds: 45));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        // Verify watchdog cancels if playback progresses while buffering.
+        player.bufferingCtrl.add(true);
+        await tester.pump(const Duration(seconds: 4));
+        player.positionCtrl.add(const Duration(seconds: 48));
+        await tester.pump(const Duration(seconds: 10));
+        expect(player.openedSources.length, 2);
+      },
+    );
+  });
+
+  group('iOS audio interruption & AudioUnit recovery', () {
+    late PrismauraStorage storage;
+    late _FakePlayerEngine player;
+    late _FakeJsEngine js;
+
+    setUp(() {
+      storage = PrismauraStorage.openInMemory();
+      storage.upsertPlugin(_mockPlugin());
+      player = _FakePlayerEngine();
+      js = _FakeJsEngine();
+    });
+
+    tearDown(() async {
+      await player.dispose();
+      storage.dispose();
+    });
+
+    testWidgets(
+      'iOS phone call (began=unknown -> ended=pause) auto-resumes; manual pause stays paused',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        var reconfigureCalls = 0;
+        final coordinator = MobileAudioInterruptionCoordinator(
+          isIOS: true,
+          readState: () => container.read(playbackProvider),
+          readNotifier: () => container.read(playbackProvider.notifier),
+          activateSession: ({required bool reconfigure}) async {
+            if (reconfigure) reconfigureCalls++;
+          },
+        );
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('1', 'Call Test Song')]);
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        // 1. iOS AVAudioSessionInterruptionType.began always emits `unknown`.
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+        expect(coordinator.pausedByInterruption, isTrue);
+
+        // 2. Call ends with shouldResume=true -> audio_session emits `ended(pause)`.
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.pause),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(reconfigureCalls, 1);
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(coordinator.pausedByInterruption, isFalse);
+
+        // Flush the 500ms post-interruption verification timer cleanly.
+        await tester.pump(const Duration(milliseconds: 600));
+
+        // 3. Manual pause before a phone call must NOT auto-resume when call ends.
+        await notifier.pause();
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        expect(coordinator.pausedByInterruption, isFalse);
+
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.pause),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+      },
+    );
+
+    testWidgets(
+      'iOS uncooperative app (ended=unknown) resumes on foreground return; becomingNoisy stays paused',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final coordinator = MobileAudioInterruptionCoordinator(
+          isIOS: true,
+          readState: () => container.read(playbackProvider),
+          readNotifier: () => container.read(playbackProvider.notifier),
+          activateSession: ({required bool reconfigure}) async {},
+        );
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('1', 'Other App Song')]);
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        // Other app grabs audio and never sends shouldResume=true.
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        coordinator.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.unknown),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+        expect(coordinator.pausedByInterruption, isTrue);
+
+        // Returning to PrismAura foreground resumes playback.
+        coordinator.handleAppResumed();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        await tester.pump(const Duration(milliseconds: 600));
+
+        // Unplugging headphones (becomingNoisy) must NOT resume on foreground return.
+        coordinator.handleBecomingNoisy();
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+        expect(coordinator.pausedByInterruption, isFalse);
+
+        coordinator.handleAppResumed();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+      },
+    );
+
+    testWidgets(
+      'stalled AudioUnit after interruption is kicked and falls back to breakpoint reopen if needed',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('1', 'Stalled AudioUnit Song')]);
+        await tester.pump();
+
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 750)),
+        );
+        player.positionCtrl.add(const Duration(seconds: 32));
+        await tester.pump(const Duration(milliseconds: 300));
+
+        await notifier.pause();
+        await tester.pump();
+
+        // Simulate CoreAudio AudioUnit ignoring play() AND kick failing -> must reopen at 32s.
+        player.stallNextPlay = true;
+        player.failNextKick = true;
+        await notifier.resumeFromInterruption();
+        await tester.pump(const Duration(milliseconds: 600));
+
+        expect(player.kickCalls, 1);
+        expect(player.openedSources.length, 2);
+        expect(player.openedSources.last.startPosition, const Duration(seconds: 32));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
       },
     );
   });
