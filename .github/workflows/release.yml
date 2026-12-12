@@ -144,12 +144,12 @@ jobs:
       - name: Install WiX Toolset v5
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.*
+          dotnet tool install --global wix --version 5.0.2
           $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
           "$toolsDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$toolsDir;$env:PATH"
           wix --version
-          wix extension add -g WixToolset.UI.wixext
+          wix extension add -g WixToolset.UI.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { throw "Failed to install WixToolset.UI.wixext" }
           wix extension list -g
 
