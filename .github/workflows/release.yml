@@ -49,6 +49,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure unzip is available on Linux runner
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y unzip
+          fi
+
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -109,6 +116,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure unzip is available on Windows runner
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
 
       - uses: subosito/flutter-action@v2
         with:
