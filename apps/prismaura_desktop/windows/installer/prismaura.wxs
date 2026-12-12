@@ -1,0 +1,76 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+    Name="PrismAura"
+    Manufacturer="PrismAura"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="7E5C9A14-8B32-4F2A-9D61-3C4A5F7E8B10"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PrismAura is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/HimiHL/prismaura-flutter" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_InstallDir" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="PrismAura" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="PrismAura" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="9B41D6C2-5E7A-4A18-B9C3-2D8F6E1A4C55">
+        <File
+          Id="PrismAuraExe"
+          Source="$(var.SourceDir)\prismaura_desktop.exe"
+          KeyPath="yes" />
+        <Shortcut
+          Id="StartMenuShortcut"
+          Directory="ApplicationProgramsFolder"
+          Name="PrismAura"
+          Description="PrismAura Music Player"
+          Icon="AppIcon.ico"
+          WorkingDirectory="INSTALLFOLDER"
+          Advertise="no" />
+        <Shortcut
+          Id="DesktopShortcut"
+          Directory="DesktopFolder"
+          Name="PrismAura"
+          Description="PrismAura Music Player"
+          Icon="AppIcon.ico"
+          WorkingDirectory="INSTALLFOLDER"
+          Advertise="no" />
+      </Component>
+
+      <Files Include="$(var.SourceDir)\**">
+        <Exclude Files="$(var.SourceDir)\prismaura_desktop.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <Component Id="ProgramMenuDir" Directory="ApplicationProgramsFolder" Guid="C3E7A910-4D25-48B1-8F62-1A9C7E3B5D40">
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\PrismAura"
+        Name="installed"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="PrismAura" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="ProgramMenuDir" />
+    </Feature>
+  </Package>
+</Wix>
