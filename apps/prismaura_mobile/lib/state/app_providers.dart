@@ -725,6 +725,8 @@ class PlaybackState {
     this.lyricOffsetMs = 0,
     this.errorMessage,
     this.isPersonalRadar = false,
+    this.isAuroraRadio = false,
+    this.radioLoading = false,
     this.prefetchedTrackKeys = const {},
   });
 
@@ -743,6 +745,8 @@ class PlaybackState {
   final int lyricOffsetMs;
   final String? errorMessage;
   final bool isPersonalRadar;
+  final bool isAuroraRadio;
+  final bool radioLoading;
   final Set<String> prefetchedTrackKeys;
 
   MusicItem? get currentTrack =>
@@ -767,6 +771,8 @@ class PlaybackState {
     String? errorMessage,
     bool clearError = false,
     bool? isPersonalRadar,
+    bool? isAuroraRadio,
+    bool? radioLoading,
     Set<String>? prefetchedTrackKeys,
   }) =>
       PlaybackState(
@@ -785,6 +791,8 @@ class PlaybackState {
         lyricOffsetMs: lyricOffsetMs ?? this.lyricOffsetMs,
         errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
         isPersonalRadar: isPersonalRadar ?? this.isPersonalRadar,
+        isAuroraRadio: isAuroraRadio ?? this.isAuroraRadio,
+        radioLoading: radioLoading ?? this.radioLoading,
         prefetchedTrackKeys: prefetchedTrackKeys ?? this.prefetchedTrackKeys,
       );
 }
@@ -796,8 +804,14 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
   final Ref _ref;
   final QueueController _queue = QueueController();
+  final AuroraRadioEngine _radioEngine = AuroraRadioEngine();
   final List<StreamSubscription<dynamic>> _subs = [];
   bool _fetchingRadar = false;
+  bool _fetchingRadio = false;
+  int _radioPluginCursor = 0;
+  final Map<String, int> _radioConsecutiveFailures = {};
+  List<String> _radioRecentFingerprints = [];
+  static const String _radioRecentKvKey = 'aurora_radio_recent_v1';
   int _playToken = 0;
   int _handledCompleteToken = -1;
   String? _retriedErrorTrackKey;
@@ -855,6 +869,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       unawaited(_player.setVolume(clamped));
     }
 
+    _loadRadioRecent();
+
     final snapshot = _storage.loadResumeSnapshot();
     if (snapshot != null && snapshot.tracks.isNotEmpty) {
       _queue.restoreSnapshot(snapshot);
@@ -865,6 +881,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         position: Duration(milliseconds: snapshot.positionMs),
         duration: _queue.currentTrack?.duration ?? Duration.zero,
         isPersonalRadar: _queue.isPersonalRadar,
+        isAuroraRadio: _queue.isAuroraRadio,
       );
       _syncPlayerRepeatMode();
       // Silently warm up restored current track + next 3 / prev 2 on background Isolate!
@@ -1062,6 +1079,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     List<MusicItem> tracks, {
     int startIndex = 0,
     bool isPersonalRadar = false,
+    bool isAuroraRadio = false,
     String? radarPluginId,
     int radarNextPage = 2,
     bool radarEnded = false,
@@ -1071,11 +1089,332 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       tracks,
       startIndex: startIndex,
       isPersonalRadar: isPersonalRadar,
+      isAuroraRadio: isAuroraRadio,
       radarPluginId: radarPluginId,
       radarNextPage: radarNextPage,
       radarEnded: radarEnded,
     );
     await _playCurrent();
+  }
+
+  void _loadRadioRecent() {
+    try {
+      final raw = _storage.getKv(_radioRecentKvKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        _radioRecentFingerprints = decoded
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+  }
+
+  void _recordRadioPlayed(MusicItem track) {
+    if (!_queue.isAuroraRadio) return;
+    _radioRecentFingerprints =
+        AuroraRadioEngine.recordPlayed(_radioRecentFingerprints, track);
+    try {
+      _storage.setKv(_radioRecentKvKey, jsonEncode(_radioRecentFingerprints));
+    } catch (_) {}
+  }
+
+  List<MusicItem> _collectFamiliarPool() {
+    final lib = _ref.read(libraryProvider);
+    final pool = <MusicItem>[
+      ...lib.favorites,
+      ...lib.history,
+      for (final pl in lib.playlists) ...pl.tracks,
+    ];
+    return pool;
+  }
+
+  /// Fetches discovery tracks from at most 2 enabled plugins per batch within a
+  /// strict shared network budget. Reuses cached Discover playlists/topLists
+  /// from SQLite KV whenever available to eliminate redundant network round-trips.
+  Future<List<MusicItem>> _fetchAuroraRadioDiscovery({
+    Duration budget = AuroraRadioEngine.discoveryNetworkBudget,
+  }) async {
+    final plugins = _ref
+        .read(pluginsProvider)
+        .enabledPlugins
+        .where((p) =>
+            p.meta.capabilities.media &&
+            (_radioConsecutiveFailures[p.id] ?? 0) < 2 &&
+            (p.meta.capabilities.personalRadar ||
+                p.meta.capabilities.topLists ||
+                p.meta.capabilities.canShowRecommendSheets))
+        .toList();
+    if (plugins.isEmpty) return const [];
+
+    // Sample at most 2 plugins round-robin per batch to keep CPU/network lean.
+    final sampleCount = min(2, plugins.length);
+    final selected = <InstalledPlugin>[];
+    for (var i = 0; i < sampleCount; i++) {
+      selected.add(plugins[(_radioPluginCursor + i) % plugins.length]);
+    }
+    _radioPluginCursor = (_radioPluginCursor + sampleCount) % plugins.length;
+
+    final deadline = DateTime.now().add(budget);
+    final results = await Future.wait(
+      selected.map((plugin) => _fetchDiscoveryFromPlugin(plugin, deadline)),
+    );
+    return [for (final list in results) ...list];
+  }
+
+  Future<List<MusicItem>> _fetchDiscoveryFromPlugin(
+    InstalledPlugin plugin,
+    DateTime deadline,
+  ) async {
+    Duration remaining() {
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) return Duration.zero;
+      return left > const Duration(seconds: 5)
+          ? const Duration(seconds: 5)
+          : left;
+    }
+
+    try {
+      final left1 = remaining();
+      if (left1 <= Duration.zero) return const [];
+
+      // 1. Prefer personal radar if supported (1 single lightweight RPC).
+      if (plugin.meta.capabilities.personalRadar) {
+        final radar = await _manager
+            .getPersonalRadar(plugin, page: 1)
+            .timeout(left1);
+        if (radar.data.isNotEmpty) {
+          _radioConsecutiveFailures[plugin.id] = 0;
+          return radar.data;
+        }
+      }
+
+      // 2. Reuse cached Discover playlists/topLists from SQLite KV (0 list RPCs!).
+      RemoteEntity? picked;
+      String pickedKind = 'playlist';
+      final cachedRaw = _storage.getKv('discover_cache_v1_${plugin.id}');
+      if (cachedRaw != null && cachedRaw.isNotEmpty) {
+        try {
+          final map = jsonDecode(cachedRaw) as Map<String, dynamic>;
+          final candidates = <({RemoteEntity entity, String kind})>[];
+          final pls = (map['playlists'] as List?)?.whereType<Map>() ?? const [];
+          for (final raw in pls.take(6)) {
+            candidates.add((
+              entity: RemoteEntity.fromPluginJson(
+                  plugin.id, Map<String, dynamic>.from(raw)),
+              kind: 'playlist',
+            ));
+          }
+          final topGroups =
+              (map['topLists'] as List?)?.whereType<Map>() ?? const [];
+          for (final g in topGroups.take(2)) {
+            final items = (g['items'] as List?)?.whereType<Map>() ?? const [];
+            for (final raw in items.take(4)) {
+              candidates.add((
+                entity: RemoteEntity.fromPluginJson(
+                    plugin.id, Map<String, dynamic>.from(raw)),
+                kind: 'topList',
+              ));
+            }
+          }
+          if (candidates.isNotEmpty) {
+            final chosen =
+                candidates[Random().nextInt(candidates.length)];
+            picked = chosen.entity;
+            pickedKind = chosen.kind;
+          }
+        } catch (_) {}
+      }
+
+      // 3. Fallback: fetch topLists once if no Discover cache exists yet.
+      if (picked == null && plugin.meta.capabilities.topLists) {
+        final left2 = remaining();
+        if (left2 <= Duration.zero) return const [];
+        final groups = await _manager.getTopLists(plugin).timeout(left2);
+        final flat = [for (final g in groups) ...g.items];
+        if (flat.isNotEmpty) {
+          picked = flat[Random().nextInt(min(flat.length, 6))];
+          pickedKind = 'topList';
+        }
+      }
+
+      if (picked == null) return const [];
+      final left3 = remaining();
+      if (left3 <= Duration.zero) return const [];
+      final detail = pickedKind == 'topList'
+          ? await _manager
+              .getTopListDetail(plugin, picked, page: 1)
+              .timeout(left3)
+          : await _manager
+              .getPlaylistInfo(plugin, picked, page: 1)
+              .timeout(left3);
+      if (detail.tracks.isNotEmpty) {
+        _radioConsecutiveFailures[plugin.id] = 0;
+      }
+      return detail.tracks;
+    } catch (e) {
+      _radioConsecutiveFailures[plugin.id] =
+          (_radioConsecutiveFailures[plugin.id] ?? 0) + 1;
+      debugPrint(
+        '[PrismAura Radio] discovery from "${plugin.platform}" failed: $e',
+      );
+      return const [];
+    }
+  }
+
+  /// Starts or resumes Aurora Radio from the Discover home entry point.
+  Future<void> startAuroraRadio() async {
+    if (_queue.isAuroraRadio && _queue.tracks.isNotEmpty) {
+      if (!state.isPlaying) {
+        await togglePlayPause();
+      }
+      return;
+    }
+    if (_fetchingRadio) return;
+    _fetchingRadio = true;
+    state = state.copyWith(radioLoading: true, clearError: true);
+    try {
+      final familiar = _collectFamiliarPool();
+      // When local familiar tracks already exist, cap initial online discovery
+      // to 3s so starting radio NEVER stalls on a slow/blackhole network.
+      final discovery = await _fetchAuroraRadioDiscovery(
+        budget: familiar.isNotEmpty
+            ? const Duration(seconds: 3)
+            : AuroraRadioEngine.discoveryNetworkBudget,
+      );
+      final batch = _radioEngine.composeBatch(
+        familiarPool: familiar,
+        discoveryPool: discovery,
+        recentFingerprints: _radioRecentFingerprints,
+        limit: AuroraRadioEngine.initialBatchSize,
+      );
+      if (batch.isEmpty) {
+        state = state.copyWith(
+          radioLoading: false,
+          errorMessage: '极光电台暂无可用曲目，请先收藏歌曲或启用至少一个音源插件',
+        );
+        return;
+      }
+      state = state.copyWith(radioLoading: false);
+      await playQueue(batch, startIndex: 0, isAuroraRadio: true);
+    } catch (e) {
+      state = state.copyWith(
+        radioLoading: false,
+        errorMessage: '极光电台启动失败：$e',
+      );
+    } finally {
+      _fetchingRadio = false;
+      if (state.radioLoading) {
+        state = state.copyWith(radioLoading: false);
+      }
+    }
+  }
+
+  /// Toggles Aurora Radio from the player bar without interrupting the current
+  /// track or its playback progress. Turning off preserves the existing queue.
+  Future<void> toggleAuroraRadio() async {
+    if (_queue.isAuroraRadio) {
+      _queue.setAuroraRadio(false);
+      state = state.copyWith(isAuroraRadio: false);
+      _saveSnapshot();
+      return;
+    }
+    if (_queue.currentTrack == null) {
+      await startAuroraRadio();
+      return;
+    }
+    await refreshAuroraRadioUpcoming();
+  }
+
+  /// Keeps the current track & playback progress intact and composes a fresh
+  /// upcoming Aurora Radio queue right behind it.
+  Future<void> refreshAuroraRadioUpcoming() async {
+    if (_queue.currentTrack == null) {
+      await startAuroraRadio();
+      return;
+    }
+    if (_fetchingRadio) return;
+    _fetchingRadio = true;
+    _queue.setAuroraRadio(true);
+    state = state.copyWith(
+      isAuroraRadio: true,
+      isPersonalRadar: false,
+      radioLoading: true,
+      clearError: true,
+    );
+    _saveSnapshot();
+    try {
+      final cur = _queue.currentTrack;
+      final familiar = _collectFamiliarPool();
+      final discovery = await _fetchAuroraRadioDiscovery();
+      final batch = _radioEngine.composeBatch(
+        familiarPool: familiar,
+        discoveryPool: discovery,
+        recentFingerprints: _radioRecentFingerprints,
+        excludeQueue: cur != null ? [cur] : const [],
+        limit: AuroraRadioEngine.initialBatchSize,
+      );
+      if (batch.isNotEmpty && _queue.isAuroraRadio) {
+        _queue.replaceUpcoming(batch, isAuroraRadio: true);
+        state = state.copyWith(
+          queue: _queue.tracks,
+          currentIndex: _queue.currentIndex,
+          isAuroraRadio: true,
+          isPersonalRadar: false,
+        );
+        _saveSnapshot();
+        if (_hasOpenedCurrentTrack) {
+          unawaited(_prefetchAdjacentTracks(
+            _playToken,
+            _ref.read(settingsProvider).preferredQuality,
+          ));
+        }
+      }
+    } catch (e) {
+      debugPrint('[PrismAura Radio] refresh upcoming failed: $e');
+    } finally {
+      _fetchingRadio = false;
+      state = state.copyWith(radioLoading: false);
+    }
+  }
+
+  Future<void> _maybeRefillAuroraRadio() async {
+    if (_fetchingRadio || !_queue.needsRadioMore) return;
+    _fetchingRadio = true;
+    try {
+      final familiar = _collectFamiliarPool();
+      // When local familiar tracks already exist, cap initial online discovery
+      // to 3s so starting radio NEVER stalls on a slow/blackhole network.
+      final discovery = await _fetchAuroraRadioDiscovery(
+        budget: familiar.isNotEmpty
+            ? const Duration(seconds: 3)
+            : AuroraRadioEngine.discoveryNetworkBudget,
+      );
+      if (!_queue.isAuroraRadio) return;
+      final tail = _queue.currentIndex >= 0
+          ? _queue.tracks.sublist(_queue.currentIndex)
+          : _queue.tracks;
+      final batch = _radioEngine.composeBatch(
+        familiarPool: familiar,
+        discoveryPool: discovery,
+        recentFingerprints: _radioRecentFingerprints,
+        excludeQueue: tail,
+        limit: AuroraRadioEngine.refillBatchSize,
+      );
+      if (batch.isNotEmpty && _queue.isAuroraRadio) {
+        _queue.appendRadioTracks(batch);
+        state = state.copyWith(
+          queue: _queue.tracks,
+          currentIndex: _queue.currentIndex,
+        );
+        _saveSnapshot();
+      }
+    } catch (e) {
+      debugPrint('[PrismAura Radio] auto-refill failed: $e');
+    } finally {
+      _fetchingRadio = false;
+    }
   }
 
   /// Fetches tracks of a remote playlist / topList / album and starts playing immediately.
@@ -1440,6 +1779,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }
   }
 
+  void clearError() {
+    if (state.errorMessage != null) {
+      state = state.copyWith(clearError: true);
+    }
+  }
+
   void adjustLyricOffset(int deltaMs) {
     final next = (state.lyricOffsetMs + deltaMs).clamp(-5000, 5000);
     state = state.copyWith(lyricOffsetMs: next);
@@ -1520,9 +1865,11 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       lyricsLoading: true,
       lyricOffsetMs: 0,
       isPersonalRadar: _queue.isPersonalRadar,
+      isAuroraRadio: _queue.isAuroraRadio,
     );
     _saveSnapshot();
     _maybePrefetchRadar();
+    unawaited(_maybeRefillAuroraRadio());
 
     final done = Completer<void>();
     _switchWaiters[token] = done;
@@ -1636,6 +1983,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
             track,
             preferredQuality: preferredQuality,
             forceRefresh: forceRefresh,
+            isCancelled: () => token != _playToken,
           );
         } catch (e) {
           primaryError = '$e';
@@ -1648,6 +1996,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
       // Automatic exact-ID fallback via enabled 洛雪 LX custom sources (tx/wy/kg/kw/mg).
       source ??= await _tryLxSourceResolution(
+        token,
         track,
         preferredQuality,
         forceRefresh: forceRefresh,
@@ -1655,6 +2004,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
       if (token != _playToken) return;
       _ref.read(libraryProvider.notifier).recordHistory(track);
+      _recordRadioPlayed(track);
       if (source == null || source.url.isEmpty) {
         _switching = false;
         state = state.copyWith(
@@ -1744,6 +2094,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   }
 
   Future<MediaSource?> _tryLxSourceResolution(
+    int token,
     MusicItem track,
     String preferredQuality, {
     bool forceRefresh = false,
@@ -1765,6 +2116,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     );
 
     for (final lx in lxPlugins) {
+      if (token != _playToken) return null;
       try {
         debugPrint(
           '[PrismAura Playback] resolving "${track.title}" via LX "${lx.platform}" (source=$lxKey, pref=$preferredQuality)',
@@ -1775,8 +2127,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
               lxTrack,
               preferredQuality: preferredQuality,
               forceRefresh: forceRefresh,
+              isCancelled: () => token != _playToken,
             )
             .timeout(const Duration(seconds: 6));
+        if (token != _playToken) return null;
         if (src != null && src.url.isNotEmpty) {
           debugPrint(
             '[PrismAura Playback] resolved via LX "${lx.platform}" -> quality=${src.quality}',
@@ -1784,6 +2138,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           return src;
         }
       } catch (e) {
+        if (token != _playToken) return null;
         debugPrint('[PrismAura Playback] LX "${lx.platform}" failed: $e');
       }
     }
@@ -2009,7 +2364,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           background: true,
         );
         if (src == null || src.url.isEmpty) {
-          src = await _tryLxSourceResolution(neighbor, preferredQuality);
+          src = await _tryLxSourceResolution(token, neighbor, preferredQuality);
         }
         return src;
       }

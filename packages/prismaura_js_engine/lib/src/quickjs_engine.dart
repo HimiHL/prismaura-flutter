@@ -103,7 +103,7 @@ class QuickJsPluginEngine implements JsEngine {
     String appVersion = '1.0.0',
   }) async {
     final script = await _loadRuntimeScript();
-    final result = await _foreground.send(script, {
+    final result = await _background.send(script, {
       'cmd': 'describe',
       'sourceCode': sourceCode,
       'appVersion': appVersion,

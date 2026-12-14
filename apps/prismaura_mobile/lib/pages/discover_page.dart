@@ -434,6 +434,8 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
                   _loadForPlugin(candidates[i]);
                 },
               ),
+              const SizedBox(height: 10),
+              const _MobileAuroraRadioBanner(),
             ],
           ),
         ),
@@ -643,6 +645,120 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
           ],
         ],
       ],
+    );
+  }
+}
+
+class _MobileAuroraRadioBanner extends ConsumerWidget {
+  const _MobileAuroraRadioBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    final radio = ref.watch(
+      playbackProvider.select(
+        (s) => (s.isAuroraRadio, s.isPlaying, s.radioLoading),
+      ),
+    );
+    final isActive = radio.$1;
+    final isPlaying = radio.$2;
+    final isLoading = radio.$3;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: isLoading
+          ? null
+          : () => ref.read(playbackProvider.notifier).startAuroraRadio(),
+      onLongPress: isLoading
+          ? null
+          : () => ref
+              .read(playbackProvider.notifier)
+              .refreshAuroraRadioUpcoming(),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [
+              p.accent.withValues(alpha: p.isDark ? 0.16 : 0.10),
+              p.surface,
+            ],
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+          ),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isActive ? p.accent.withValues(alpha: 0.45) : p.border,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: p.accent.withValues(alpha: p.isDark ? 0.22 : 0.14),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              alignment: Alignment.center,
+              child: isLoading
+                  ? CupertinoActivityIndicator(radius: 8, color: p.accent)
+                  : Icon(
+                      CupertinoIcons.dot_radiowaves_left_right,
+                      size: 18,
+                      color: p.accent,
+                    ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isActive
+                        ? (isPlaying ? '极光电台 · 漫游中' : '极光电台 · 已暂停')
+                        : '极光电台',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    '本地喜好 + 在线发现 2:1 混播，自动续曲',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+            if (isActive) ...[
+              const SizedBox(width: 6),
+              PrismButton(
+                label: '换一批',
+                compact: true,
+                onPressed: isLoading
+                    ? null
+                    : () => ref
+                        .read(playbackProvider.notifier)
+                        .refreshAuroraRadioUpcoming(),
+              ),
+            ] else ...[
+              const SizedBox(width: 6),
+              PrismButton(
+                label: '开启',
+                primary: true,
+                compact: true,
+                onPressed: isLoading
+                    ? null
+                    : () =>
+                        ref.read(playbackProvider.notifier).startAuroraRadio(),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

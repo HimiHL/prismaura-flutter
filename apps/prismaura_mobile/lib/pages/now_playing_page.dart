@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
+import '../shell/mobile_shell.dart' show showMobileQueueModal;
 import '../state/app_providers.dart';
 import '../state/sleep_timer_provider.dart';
 import '../theme/aurora_themes.dart';
@@ -322,6 +323,112 @@ class NowPlayingPage extends ConsumerWidget {
                               onTap: () =>
                                   pushFullScreen(context, MvPlayerPage(track: track)),
                             ),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => showMobileQueueModal(context),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.surface,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: p.border),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    CupertinoIcons.list_bullet,
+                                    size: 13,
+                                    color: p.textSecondary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '队列',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          Consumer(
+                            builder: (context, radioRef, _) {
+                              final radio = radioRef.watch(
+                                playbackProvider.select(
+                                  (s) => (s.isAuroraRadio, s.radioLoading),
+                                ),
+                              );
+                              final isRadio = radio.$1;
+                              final loading = radio.$2;
+                              return GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: loading
+                                    ? null
+                                    : () => radioRef
+                                        .read(playbackProvider.notifier)
+                                        .toggleAuroraRadio(),
+                                onLongPress: loading
+                                    ? null
+                                    : () => radioRef
+                                        .read(playbackProvider.notifier)
+                                        .refreshAuroraRadioUpcoming(),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isRadio
+                                        ? p.accent.withValues(
+                                            alpha: p.isDark ? 0.16 : 0.12,
+                                          )
+                                        : p.surface,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: isRadio
+                                          ? p.accent.withValues(alpha: 0.45)
+                                          : p.border,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (loading)
+                                        CupertinoActivityIndicator(
+                                          radius: 6,
+                                          color: p.accent,
+                                        )
+                                      else
+                                        Icon(
+                                          CupertinoIcons.dot_radiowaves_left_right,
+                                          size: 13,
+                                          color: isRadio
+                                              ? p.accent
+                                              : p.textSecondary,
+                                        ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        isRadio ? '电台中' : '极光电台',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: isRadio
+                                              ? p.accent
+                                              : p.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                           Consumer(
                             builder: (context, timerRef, _) {
                               final st = timerRef.watch(sleepTimerProvider);

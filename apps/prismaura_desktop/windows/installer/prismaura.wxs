@@ -39,6 +39,7 @@
           Directory="ApplicationProgramsFolder"
           Name="PrismAura"
           Description="PrismAura Music Player"
+          Target="[#PrismAuraExe]"
           Icon="AppIcon.ico"
           WorkingDirectory="INSTALLFOLDER"
           Advertise="no" />
@@ -47,6 +48,7 @@
           Directory="DesktopFolder"
           Name="PrismAura"
           Description="PrismAura Music Player"
+          Target="[#PrismAuraExe]"
           Icon="AppIcon.ico"
           WorkingDirectory="INSTALLFOLDER"
           Advertise="no" />

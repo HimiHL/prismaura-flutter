@@ -240,6 +240,7 @@ class _MobileShellState extends ConsumerState<MobileShell>
   StreamSubscription<void>? _noisySub;
   StreamSubscription<void>? _mediaServicesResetSub;
   PlaybackNotifier? _playbackNotifier;
+  Timer? _errorDismissTimer;
 
   final _navKeys = List.generate(5, (_) => GlobalKey<NavigatorState>());
 
@@ -332,6 +333,7 @@ class _MobileShellState extends ConsumerState<MobileShell>
 
   @override
   void dispose() {
+    _errorDismissTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _audioCoordinator.dispose();
     final notifier = _playbackNotifier;
@@ -358,6 +360,18 @@ class _MobileShellState extends ConsumerState<MobileShell>
     ref.listen<PlaybackState>(playbackProvider, (_, next) {
       PrismMediaSessionHandler.instance?.syncFromPlayback(next);
     });
+    ref.listen<String?>(
+      playbackProvider.select((s) => s.errorMessage),
+      (_, next) {
+        _errorDismissTimer?.cancel();
+        if (next != null) {
+          _errorDismissTimer = Timer(const Duration(seconds: 5), () {
+            if (!mounted) return;
+            ref.read(playbackProvider.notifier).clearError();
+          });
+        }
+      },
+    );
     final p = PrismPalette.of(context);
     final error = ref.watch(playbackProvider.select((s) => s.errorMessage));
 
@@ -437,6 +451,21 @@ class _MobileShellState extends ConsumerState<MobileShell>
                               onPressed: () =>
                                   ref.read(playbackProvider.notifier).next(),
                             ),
+                            const SizedBox(width: 4),
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => ref
+                                  .read(playbackProvider.notifier)
+                                  .clearError(),
+                              child: const Padding(
+                                padding: EdgeInsets.all(4),
+                                child: Icon(
+                                  CupertinoIcons.xmark,
+                                  size: 16,
+                                  color: Color(0xCCFFFFFF),
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -481,7 +510,7 @@ class _MobileShellState extends ConsumerState<MobileShell>
               height: 420,
               child: IgnorePointer(
                 ignoring: !_showQueue,
-                child: _QueueSheet(open: _showQueue),
+                child: MobileQueueSheet(open: _showQueue),
               ),
             ),
             Positioned(
@@ -571,6 +600,7 @@ class _MiniPlayer extends ConsumerWidget {
     final p = PrismPalette.of(context);
     final track = ref.watch(playbackProvider.select((s) => s.currentTrack));
     final isPlaying = ref.watch(playbackProvider.select((s) => s.isPlaying));
+    final order = ref.watch(playbackProvider.select((s) => s.order));
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -601,23 +631,32 @@ class _MiniPlayer extends ConsumerWidget {
           SizedBox(
             height: 64,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Row(
                 children: [
                   const Expanded(child: _MiniTrackPager()),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 2),
                   PrismIconButton(
-                    icon: CupertinoIcons.list_bullet,
-                    size: 19,
-                    color: queueOpen ? p.accent : p.textSecondary,
-                    onPressed: onToggleQueue,
+                    icon: switch (order) {
+                      PlaybackOrder.sequential => CupertinoIcons.repeat,
+                      PlaybackOrder.repeatOne => CupertinoIcons.repeat_1,
+                      PlaybackOrder.shuffle => CupertinoIcons.shuffle,
+                    },
+                    size: 18,
+                    color: order == PlaybackOrder.sequential
+                        ? p.textSecondary
+                        : p.accent,
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      ref.read(playbackProvider.notifier).cycleOrder();
+                    },
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   GestureDetector(
                     onTap: () => ref.read(playbackProvider.notifier).togglePlayPause(),
                     child: Container(
-                      width: 40,
-                      height: 40,
+                      width: 38,
+                      height: 38,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: p.playBtnBg,
@@ -629,9 +668,16 @@ class _MiniPlayer extends ConsumerWidget {
                             ? CupertinoIcons.pause_fill
                             : CupertinoIcons.play_fill,
                         color: p.playBtnFg,
-                        size: 18,
+                        size: 17,
                       ),
                     ),
+                  ),
+                  const SizedBox(width: 4),
+                  PrismIconButton(
+                    icon: CupertinoIcons.list_bullet,
+                    size: 19,
+                    color: queueOpen ? p.accent : p.textSecondary,
+                    onPressed: onToggleQueue,
                   ),
                 ],
               ),
@@ -1009,21 +1055,40 @@ class _MiniQualityBadge extends StatelessWidget {
   }
 }
 
-class _QueueSheet extends ConsumerStatefulWidget {
-  const _QueueSheet({required this.open});
+Future<void> showMobileQueueModal(BuildContext context) {
+  final height = MediaQuery.of(context).size.height * 0.62;
+  return showCupertinoModalPopup<void>(
+    context: context,
+    builder: (ctx) => SizedBox(
+      height: height.clamp(360.0, 560.0),
+      child: const MobileQueueSheet(open: true),
+    ),
+  );
+}
+
+class MobileQueueSheet extends ConsumerStatefulWidget {
+  const MobileQueueSheet({super.key, required this.open});
 
   final bool open;
 
   @override
-  ConsumerState<_QueueSheet> createState() => _QueueSheetState();
+  ConsumerState<MobileQueueSheet> createState() => _MobileQueueSheetState();
 }
 
-class _QueueSheetState extends ConsumerState<_QueueSheet> {
+class _MobileQueueSheetState extends ConsumerState<MobileQueueSheet> {
   static const double _itemExtent = 56.0;
   final _scrollCtrl = ScrollController();
 
   @override
-  void didUpdateWidget(covariant _QueueSheet oldWidget) {
+  void initState() {
+    super.initState();
+    if (widget.open) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MobileQueueSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.open && !oldWidget.open) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
@@ -1054,6 +1119,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
     final queue = ref.watch(playbackProvider.select((s) => s.queue));
     final current = ref.watch(playbackProvider.select((s) => s.currentIndex));
     final radar = ref.watch(playbackProvider.select((s) => s.isPersonalRadar));
+    final radio = ref.watch(playbackProvider.select((s) => s.isAuroraRadio));
     final prefetched =
         ref.watch(playbackProvider.select((s) => s.prefetchedTrackKeys));
 
@@ -1077,7 +1143,11 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
               child: Row(
                 children: [
                   Text(
-                    radar ? '私人雷达 (${queue.length})' : '播放队列 (${queue.length})',
+                    radio
+                        ? '极光电台 (${queue.length})'
+                        : radar
+                            ? '私人雷达 (${queue.length})'
+                            : '播放队列 (${queue.length})',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,

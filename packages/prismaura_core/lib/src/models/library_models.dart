@@ -65,6 +65,7 @@ class QueueSnapshot {
     this.positionMs = 0,
     this.order = PlaybackOrder.sequential,
     this.isPersonalRadar = false,
+    this.isAuroraRadio = false,
     this.radarPluginId,
     this.radarNextPage = 2,
     this.radarEnded = false,
@@ -75,6 +76,7 @@ class QueueSnapshot {
   final int positionMs;
   final PlaybackOrder order;
   final bool isPersonalRadar;
+  final bool isAuroraRadio;
   final String? radarPluginId;
   final int radarNextPage;
   final bool radarEnded;
@@ -90,6 +92,7 @@ class QueueSnapshot {
         'positionMs': positionMs,
         'order': order.name,
         'isPersonalRadar': isPersonalRadar,
+        'isAuroraRadio': isAuroraRadio,
         'radarPluginId': radarPluginId,
         'radarNextPage': radarNextPage,
         'radarEnded': radarEnded,
@@ -109,6 +112,7 @@ class QueueSnapshot {
           orElse: () => PlaybackOrder.sequential,
         ),
         isPersonalRadar: json['isPersonalRadar'] == true,
+        isAuroraRadio: json['isAuroraRadio'] == true,
         radarPluginId: json['radarPluginId']?.toString(),
         radarNextPage: (json['radarNextPage'] as num?)?.toInt() ?? 2,
         radarEnded: json['radarEnded'] == true,

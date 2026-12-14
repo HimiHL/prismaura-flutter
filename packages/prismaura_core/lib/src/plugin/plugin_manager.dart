@@ -214,6 +214,7 @@ class PluginManager {
     String preferredQuality = 'high',
     bool forceRefresh = false,
     bool background = false,
+    bool Function()? isCancelled,
   }) async {
     final available = song.qualities.isNotEmpty
         ? song.qualities
@@ -238,6 +239,7 @@ class PluginManager {
 
     Object? lastError;
     for (final quality in candidates) {
+      if (isCancelled?.call() == true) return null;
       final cacheKey = mediaCache.buildKey(
         pluginId: plugin.id,
         sourceHash: plugin.sourceHash,
@@ -257,9 +259,10 @@ class PluginManager {
           plugin,
           'getMediaSource',
           [song.toPluginPayload(), quality],
-          timeout: const Duration(seconds: 15),
+          timeout: const Duration(seconds: 8),
           background: background,
         );
+        if (isCancelled?.call() == true) return null;
         if (raw is Map) {
           final source = MediaSource.fromJson(
             Map<String, dynamic>.from(raw),
@@ -275,6 +278,7 @@ class PluginManager {
           }
         }
       } catch (e) {
+        if (isCancelled?.call() == true) return null;
         lastError = e;
       }
     }

@@ -25,6 +25,7 @@ class QueueController {
   int _shufflePos = -1;
 
   bool _isPersonalRadar = false;
+  bool _isAuroraRadio = false;
   String? _radarPluginId;
   int _radarNextPage = 2;
   bool _radarEnded = false;
@@ -33,6 +34,7 @@ class QueueController {
   int get currentIndex => _currentIndex;
   PlaybackOrder get order => _order;
   bool get isPersonalRadar => _isPersonalRadar;
+  bool get isAuroraRadio => _isAuroraRadio;
   String? get radarPluginId => _radarPluginId;
   int get radarNextPage => _radarNextPage;
   bool get radarEnded => _radarEnded;
@@ -50,10 +52,17 @@ class QueueController {
       _radarPluginId != null &&
       (_tracks.length - 1 - _currentIndex) <= 3;
 
+  /// True when Aurora Radio queue is near tail and should auto-refill.
+  bool get needsRadioMore =>
+      _isAuroraRadio &&
+      _tracks.isNotEmpty &&
+      (_tracks.length - 1 - _currentIndex) <= 5;
+
   void setQueue(
     List<MusicItem> tracks, {
     int startIndex = 0,
     bool isPersonalRadar = false,
+    bool isAuroraRadio = false,
     String? radarPluginId,
     int radarNextPage = 2,
     bool radarEnded = false,
@@ -62,10 +71,63 @@ class QueueController {
     _currentIndex =
         _tracks.isEmpty ? -1 : startIndex.clamp(0, _tracks.length - 1);
     _isPersonalRadar = isPersonalRadar;
+    _isAuroraRadio = isAuroraRadio;
     _radarPluginId = radarPluginId;
     _radarNextPage = radarNextPage;
     _radarEnded = radarEnded;
     _rebuildShuffleDeck(pinCurrentAtFront: true);
+  }
+
+  void setAuroraRadio(bool enabled) {
+    _isAuroraRadio = enabled;
+    if (enabled) {
+      _isPersonalRadar = false;
+    }
+  }
+
+  /// Replaces only the upcoming tail after [_currentIndex] while preserving
+  /// the currently playing track and its playback progress untouched.
+  void replaceUpcoming(
+    List<MusicItem> upcoming, {
+    bool? isAuroraRadio,
+  }) {
+    if (isAuroraRadio != null) {
+      setAuroraRadio(isAuroraRadio);
+    }
+    if (_tracks.isEmpty || _currentIndex < 0) {
+      setQueue(
+        upcoming,
+        startIndex: 0,
+        isAuroraRadio: _isAuroraRadio,
+      );
+      return;
+    }
+    final kept = _tracks.sublist(0, _currentIndex + 1);
+    final existingKeys = kept.map((e) => e.key).toSet();
+    final filtered = <MusicItem>[
+      for (final t in upcoming)
+        if (existingKeys.add(t.key)) t,
+    ];
+    _tracks = [...kept, ...filtered];
+    _rebuildShuffleDeck(pinCurrentAtFront: true);
+    _trimRadarWindow();
+  }
+
+  /// Appends fresh Aurora Radio tracks to the tail and bounds played history.
+  void appendRadioTracks(List<MusicItem> incoming) {
+    final existingKeys = _tracks.map((e) => e.key).toSet();
+    final addedIndices = <int>[];
+    for (final track in incoming) {
+      if (existingKeys.add(track.key)) {
+        addedIndices.add(_tracks.length);
+        _tracks.add(track);
+      }
+    }
+    if (addedIndices.isNotEmpty && _shuffleOrder.isNotEmpty) {
+      addedIndices.shuffle(_random);
+      _shuffleOrder.addAll(addedIndices);
+    }
+    _trimRadarWindow();
   }
 
   void restoreSnapshot(QueueSnapshot snapshot) {
@@ -74,6 +136,7 @@ class QueueController {
       snapshot.tracks,
       startIndex: snapshot.currentIndex,
       isPersonalRadar: snapshot.isPersonalRadar,
+      isAuroraRadio: snapshot.isAuroraRadio,
       radarPluginId: snapshot.radarPluginId,
       radarNextPage: snapshot.radarNextPage,
       radarEnded: snapshot.radarEnded,
@@ -86,6 +149,7 @@ class QueueController {
         positionMs: positionMs,
         order: _order,
         isPersonalRadar: _isPersonalRadar,
+        isAuroraRadio: _isAuroraRadio,
         radarPluginId: _radarPluginId,
         radarNextPage: _radarNextPage,
         radarEnded: _radarEnded,
@@ -274,7 +338,7 @@ class QueueController {
   }
 
   void _trimRadarWindow() {
-    if (!_isPersonalRadar) return;
+    if (!_isPersonalRadar && !_isAuroraRadio) return;
     if (_currentIndex > radarHistoryWindow) {
       final drop = _currentIndex - radarHistoryWindow;
       _tracks.removeRange(0, drop);

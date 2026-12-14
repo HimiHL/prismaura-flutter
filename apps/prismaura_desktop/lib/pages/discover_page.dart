@@ -466,6 +466,8 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
             ),
           ],
         ),
+        const SizedBox(height: 14),
+        const _DesktopAuroraRadioBanner(),
         if (tagChips.isNotEmpty || hasAllGroups) ...[
           const SizedBox(height: 16),
           Wrap(
@@ -587,6 +589,140 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
           ],
         ],
       ],
+    );
+  }
+}
+
+class _DesktopAuroraRadioBanner extends ConsumerWidget {
+  const _DesktopAuroraRadioBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = PrismPalette.of(context);
+    final radio = ref.watch(
+      playbackProvider.select(
+        (s) => (s.isAuroraRadio, s.isPlaying, s.radioLoading),
+      ),
+    );
+    final isActive = radio.$1;
+    final isPlaying = radio.$2;
+    final isLoading = radio.$3;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [
+            p.accent.withValues(alpha: p.isDark ? 0.16 : 0.10),
+            p.surface,
+          ],
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isActive ? p.accent.withValues(alpha: 0.5) : p.border,
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: p.accent.withValues(alpha: p.isDark ? 0.22 : 0.14),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            alignment: Alignment.center,
+            child: isLoading
+                ? SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: p.accent,
+                    ),
+                  )
+                : Icon(Icons.radio_rounded, size: 20, color: p.accent),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '极光电台',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    if (isActive) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.accent.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          isPlaying ? '漫游中' : '已暂停',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: p.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '基于收藏、历史与在线推荐智能 2:1 混播，临近队尾自动续曲',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: p.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          if (isActive) ...[
+            PrismButton(
+              label: '换一批',
+              compact: true,
+              onPressed: isLoading
+                  ? null
+                  : () => ref
+                      .read(playbackProvider.notifier)
+                      .refreshAuroraRadioUpcoming(),
+            ),
+            const SizedBox(width: 8),
+          ],
+          PrismButton(
+            label: isActive ? (isPlaying ? '关闭电台' : '继续电台') : '开启电台',
+            primary: !isActive || !isPlaying,
+            compact: true,
+            onPressed: isLoading
+                ? null
+                : () {
+                    final notifier = ref.read(playbackProvider.notifier);
+                    if (isActive && isPlaying) {
+                      notifier.toggleAuroraRadio();
+                    } else {
+                      notifier.startAuroraRadio();
+                    }
+                  },
+          ),
+        ],
+      ),
     );
   }
 }

@@ -101,8 +101,11 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     }));
   }
 
+  Timer? _errorDismissTimer;
+
   @override
   void dispose() {
+    _errorDismissTimer?.cancel();
     unawaited(_mediaControls?.dispose());
     _trayService?.disposeTray();
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
@@ -205,6 +208,20 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
           artwork: next.$4,
           isPlaying: next.$5,
         );
+      },
+    );
+
+    // Auto-dismiss playback error toast after 5s so it never blocks the UI.
+    ref.listen<String?>(
+      playbackProvider.select((s) => s.errorMessage),
+      (_, next) {
+        _errorDismissTimer?.cancel();
+        if (next != null) {
+          _errorDismissTimer = Timer(const Duration(seconds: 5), () {
+            if (!mounted) return;
+            ref.read(playbackProvider.notifier).clearError();
+          });
+        }
       },
     );
 
@@ -384,6 +401,22 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                           onPressed: () => ref
                                               .read(playbackProvider.notifier)
                                               .next(),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        InkWell(
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                          onTap: () => ref
+                                              .read(playbackProvider.notifier)
+                                              .clearError(),
+                                          child: const Padding(
+                                            padding: EdgeInsets.all(4),
+                                            child: Icon(
+                                              Icons.close_rounded,
+                                              size: 16,
+                                              color: Color(0xCCFFFFFF),
+                                            ),
+                                          ),
                                         ),
                                       ],
                                     ),
@@ -882,6 +915,52 @@ class _BottomDock extends ConsumerWidget {
                           ),
                         ),
                         const SizedBox(width: 6),
+                        Consumer(
+                          builder: (context, radioRef, _) {
+                            final radio = radioRef.watch(
+                              playbackProvider.select(
+                                (s) => (s.isAuroraRadio, s.radioLoading),
+                              ),
+                            );
+                            final isRadio = radio.$1;
+                            final loading = radio.$2;
+                            return Tooltip(
+                              message: isRadio
+                                  ? '极光电台已开启（点击关闭，右键换一批）'
+                                  : '开启极光电台（不打断当前曲目）',
+                              child: GestureDetector(
+                                onSecondaryTap: loading
+                                    ? null
+                                    : () => radioRef
+                                        .read(playbackProvider.notifier)
+                                        .refreshAuroraRadioUpcoming(),
+                                child: IconButton(
+                                  icon: loading
+                                      ? SizedBox(
+                                          width: 15,
+                                          height: 15,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: p.accent,
+                                          ),
+                                        )
+                                      : Icon(
+                                          Icons.radio_rounded,
+                                          size: 18,
+                                          color: isRadio
+                                              ? p.accent
+                                              : p.textSecondary,
+                                        ),
+                                  onPressed: loading
+                                      ? null
+                                      : () => radioRef
+                                          .read(playbackProvider.notifier)
+                                          .toggleAuroraRadio(),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                         IconButton(
                           tooltip: '全屏极光词页',
                           icon: Icon(Icons.lyrics_outlined,
