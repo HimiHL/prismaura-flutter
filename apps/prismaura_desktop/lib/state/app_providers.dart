@@ -816,6 +816,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   int _handledCompleteToken = -1;
   String? _retriedErrorTrackKey;
   int _retriedErrorCount = 0;
+  String? _failedQualitiesTrackKey;
+  final Set<String> _failedQualities = {};
+  String? _pendingOverrideQuality;
   bool _userPaused = false;
   bool _wasPlaying = false;
   bool _switching = false;
@@ -1013,6 +1016,40 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           unawaited(_playCurrent(
             forceRefresh: true,
             resumePos: state.position,
+            overrideQuality: state.activeQuality,
+            isNetworkRetry: true,
+          ));
+          return;
+        }
+        // If libmpv failed to open/decode the resolved stream (e.g. broken/403
+        // high-quality QMC2/FLAC URL), automatically step down to the next lower quality!
+        if (_failedQualitiesTrackKey != cur.key) {
+          _failedQualitiesTrackKey = cur.key;
+          _failedQualities.clear();
+        }
+        final curQuality =
+            state.activeQuality ?? _ref.read(settingsProvider).preferredQuality;
+        _failedQualities.add(curQuality.toLowerCase());
+        final plugin = _ref.read(pluginsProvider).byId(cur.pluginId);
+        final available = cur.qualities.isNotEmpty
+            ? cur.qualities
+            : (plugin != null && plugin.meta.supportedQualities.isNotEmpty
+                ? plugin.meta.supportedQualities
+                : QualityRanks.defaultQualities);
+        final nextQuality = QualityRanks.nextLowerQuality(
+          available,
+          curQuality,
+          excluded: _failedQualities,
+        );
+        if (nextQuality != null) {
+          _retriedErrorCount = 0;
+          debugPrint(
+            '[PrismAura Playback] stream failed at "$curQuality" -> auto-downgrading to "$nextQuality"',
+          );
+          unawaited(_playCurrent(
+            forceRefresh: true,
+            resumePos: state.position,
+            overrideQuality: nextQuality,
             isNetworkRetry: true,
           ));
           return;
@@ -1805,6 +1842,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   Future<void> _playCurrent({
     bool forceRefresh = false,
     Duration? resumePos,
+    String? overrideQuality,
     bool isNetworkRetry = false,
   }) {
     final track = _queue.currentTrack;
@@ -1820,6 +1858,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _playingFromDiskCache = false;
     _pendingForceRefresh = forceRefresh;
     _pendingResumePos = resumePos;
+    _pendingOverrideQuality = overrideQuality;
     _userPaused = false;
     _wasPlaying = false;
     _switching = true;
@@ -1828,6 +1867,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     if (!forceRefresh) {
       _retriedErrorTrackKey = null;
       _retriedErrorCount = 0;
+      _failedQualitiesTrackKey = null;
+      _failedQualities.clear();
     }
     final preferredQuality = _ref.read(settingsProvider).preferredQuality;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1905,13 +1946,16 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         }
         final forceRefresh = _pendingForceRefresh;
         final resumePos = _pendingResumePos;
+        final overrideQuality = _pendingOverrideQuality;
         _pendingForceRefresh = false;
         _pendingResumePos = null;
+        _pendingOverrideQuality = null;
         await _resolveCurrent(
           token,
           track,
           forceRefresh: forceRefresh,
           resumePos: resumePos,
+          overrideQuality: overrideQuality,
         );
         if (token == _playToken) {
           _finishSwitchWaiters((t) => t <= token);
@@ -1929,13 +1973,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     MusicItem track, {
     required bool forceRefresh,
     Duration? resumePos,
+    String? overrideQuality,
   }) async {
     if (token != _playToken) return;
     if (!forceRefresh) {
       _retriedErrorTrackKey = null;
       _retriedErrorCount = 0;
     }
-    final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+    final preferredQuality =
+        overrideQuality ?? _ref.read(settingsProvider).preferredQuality;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final poolKey = '${track.key}|$preferredQuality';
     final instantHit = !forceRefresh ? _prefetchPool[poolKey] : null;

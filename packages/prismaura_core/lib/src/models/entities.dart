@@ -125,6 +125,29 @@ class QualityRanks {
     }
     return result;
   }
+
+  /// Returns the next lower quality strictly below [current] that is not in
+  /// [excluded] (case-insensitive), or `null` if already at the lowest tier.
+  static String? nextLowerQuality(
+    List<String> available,
+    String current, {
+    Set<String> excluded = const {},
+  }) {
+    final sorted = sortQualities(available);
+    if (sorted.isEmpty) return null;
+    final lowerExcluded = excluded.map((e) => e.toLowerCase()).toSet();
+    final curLower = current.toLowerCase();
+    final curIdx = sorted.indexWhere((q) => q.toLowerCase() == curLower);
+    final startIdx = curIdx >= 0 ? curIdx - 1 : sorted.length - 1;
+    for (var i = startIdx; i >= 0; i--) {
+      final candidate = sorted[i];
+      final candLower = candidate.toLowerCase();
+      if (candLower != curLower && !lowerExcluded.contains(candLower)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
 }
 
 /// Music track entity preserving all plugin-private fields in [raw].

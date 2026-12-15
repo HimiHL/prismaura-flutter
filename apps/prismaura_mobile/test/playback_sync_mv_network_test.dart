@@ -243,6 +243,7 @@ class _FakeJsEngine implements JsEngine {
     if (method == 'getMediaSource') {
       mediaSourceCalls++;
       final track = args.first as Map;
+      final quality = args.length > 1 ? args[1]?.toString() ?? 'high' : 'high';
       if (slowTrackId != null && track['id'] == slowTrackId && slowTrackDelay > Duration.zero) {
         await Future<void>.delayed(slowTrackDelay);
       }
@@ -250,8 +251,8 @@ class _FakeJsEngine implements JsEngine {
         throw StateError('Network unreachable');
       }
       return {
-        'url': 'https://cdn.example.com/${track['id']}.mp3',
-        'quality': 'high',
+        'url': 'https://cdn.example.com/${track['id']}_$quality.mp3',
+        'quality': quality,
       };
     }
     if (method == 'getLyric') {
@@ -1147,6 +1148,42 @@ void main() {
 
         expect(find.byType(MobileQueueSheet), findsOneWidget);
         expect(find.text('Lyric Track Two'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'libmpv Failed to open on highest quality (e.g. proxy QMC2 stream) automatically downgrades to next lower quality',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        container.read(settingsProvider.notifier).setPreferredQuality('super');
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('qmc1', 'Encrypted Lossless Track')]);
+        await tester.pump();
+        expect(container.read(playbackProvider).activeQuality, 'super');
+        expect(player.openedSources.length, 1);
+
+        // 1st error at super -> retries once with forceRefresh at super.
+        player.errorCtrl.add('Failed to open http://127.0.0.1:59192/stream/abc');
+        await tester.pump();
+        expect(player.openedSources.length, 2);
+        expect(container.read(playbackProvider).activeQuality, 'super');
+
+        // 2nd error at super -> automatically downgrades to high!
+        player.errorCtrl.add('Failed to open http://127.0.0.1:59192/stream/def');
+        await tester.pump();
+        expect(player.openedSources.length, 3);
+        expect(container.read(playbackProvider).activeQuality, 'high');
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(container.read(playbackProvider).errorMessage, isNull);
       },
     );
   });

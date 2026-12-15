@@ -295,21 +295,8 @@ class DioPluginHostBridge implements PluginHostBridge {
     _inflight[request.id] = cancelToken;
 
     try {
-      final headers = <String, dynamic>{};
-      var hasExplicitCookie = false;
-      request.headers.forEach((k, v) {
-        if (k.toLowerCase() == 'cookie') hasExplicitCookie = true;
-        headers[k] = v;
-      });
-      if (allowCookies && !hasExplicitCookie) {
-        final cookieHeader = cookieStore.buildCookieHeader(pluginId, request.url);
-        if (cookieHeader.isNotEmpty) {
-          headers['Cookie'] = cookieHeader;
-        }
-      }
-
-      dynamic body = request.body;
-      if (body is String && utf8.encode(body).length > maxBodyBytes) {
+      dynamic currentBody = request.body;
+      if (currentBody is String && utf8.encode(currentBody).length > maxBodyBytes) {
         return const BridgeHttpResponse(
           ok: false,
           error: '请求体超过 4 MiB 上限',
@@ -317,21 +304,91 @@ class DioPluginHostBridge implements PluginHostBridge {
       }
 
       final wantBinary = request.responseType.toLowerCase() == 'arraybuffer';
-      final response = await _dio.requestUri<List<int>>(
-        uri,
-        data: body,
-        cancelToken: cancelToken,
-        options: Options(
-          method: request.method,
-          headers: headers,
-          responseType: ResponseType.bytes,
-          followRedirects: request.followRedirects,
-          maxRedirects: request.followRedirects ? 5 : 0,
-          sendTimeout: Duration(milliseconds: request.timeoutMs),
-          receiveTimeout: Duration(milliseconds: request.timeoutMs),
-          validateStatus: (_) => true,
-        ),
-      );
+      final maxHops = request.followRedirects ? 5 : 0;
+      var currentUri = uri;
+      var currentMethod = request.method.toUpperCase();
+      final allSetCookies = <String>[];
+      late Response<List<int>> response;
+
+      for (var hop = 0; hop <= maxHops; hop++) {
+        final hopHeaders = <String, dynamic>{};
+        var hasExplicitCookie = false;
+        request.headers.forEach((k, v) {
+          final lower = k.toLowerCase();
+          if (lower == 'cookie') hasExplicitCookie = true;
+          if (hop > 0 &&
+              (lower == 'host' ||
+                  (currentBody == null &&
+                      (lower == 'content-length' || lower == 'content-type')))) {
+            return;
+          }
+          hopHeaders[k] = v;
+        });
+        if (allowCookies && (!hasExplicitCookie || hop > 0)) {
+          final cookieHeader =
+              cookieStore.buildCookieHeader(pluginId, currentUri.toString());
+          if (cookieHeader.isNotEmpty) {
+            hopHeaders['Cookie'] = cookieHeader;
+          }
+        }
+
+        response = await _dio.requestUri<List<int>>(
+          currentUri,
+          data: currentBody,
+          cancelToken: cancelToken,
+          options: Options(
+            method: currentMethod,
+            headers: hopHeaders,
+            responseType: ResponseType.bytes,
+            followRedirects: false,
+            maxRedirects: 0,
+            sendTimeout: Duration(milliseconds: request.timeoutMs),
+            receiveTimeout: Duration(milliseconds: request.timeoutMs),
+            validateStatus: (_) => true,
+          ),
+        );
+
+        final hopSetCookies = <String>[];
+        response.headers.forEach((name, values) {
+          if (name.toLowerCase() == 'set-cookie') {
+            hopSetCookies.addAll(values);
+          }
+        });
+        if (hopSetCookies.isNotEmpty) {
+          allSetCookies.addAll(hopSetCookies);
+          if (allowCookies) {
+            cookieStore.ingestResponseCookies(
+              pluginId,
+              currentUri.toString(),
+              hopSetCookies,
+            );
+          }
+        }
+
+        final status = response.statusCode ?? 0;
+        final isRedirect = status == 301 ||
+            status == 302 ||
+            status == 303 ||
+            status == 307 ||
+            status == 308;
+        if (request.followRedirects && isRedirect && hop < maxHops) {
+          final location = response.headers.value('location')?.trim();
+          if (location != null && location.isNotEmpty) {
+            final nextUri = currentUri.resolve(location);
+            if (nextUri.scheme == 'http' || nextUri.scheme == 'https') {
+              if ((status == 301 || status == 302 || status == 303) &&
+                  currentMethod != 'GET' &&
+                  currentMethod != 'HEAD') {
+                currentMethod = 'GET';
+                currentBody = null;
+              }
+              currentUri = nextUri;
+              continue;
+            }
+          }
+        }
+        break;
+      }
 
       final bytes = response.data ?? const <int>[];
       if (bytes.length > maxBodyBytes) {
@@ -341,20 +398,16 @@ class DioPluginHostBridge implements PluginHostBridge {
         );
       }
 
-      final finalUrl = response.realUri.toString();
+      final finalUrl = currentUri.toString();
       final outHeaders = <String, dynamic>{};
-      final setCookies = <String>[];
       response.headers.forEach((name, values) {
         if (name.toLowerCase() == 'set-cookie') {
-          setCookies.addAll(values);
-          outHeaders[name] = values;
-        } else {
-          outHeaders[name] = values.length == 1 ? values.first : values.join(', ');
+          return;
         }
+        outHeaders[name] = values.length == 1 ? values.first : values.join(', ');
       });
-
-      if (allowCookies && setCookies.isNotEmpty) {
-        cookieStore.ingestResponseCookies(pluginId, finalUrl, setCookies);
+      if (allSetCookies.isNotEmpty) {
+        outHeaders['set-cookie'] = allSetCookies;
       }
 
       if (wantBinary) {
