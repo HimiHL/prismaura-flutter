@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
 import '../state/app_providers.dart';
@@ -840,6 +841,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ],
           ),
         ),
+        Divider(color: p.border, height: 1),
+        const _DesktopVersionSection(),
       ],
     );
   }
@@ -1179,6 +1182,48 @@ class _SettingsSection extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _DesktopVersionSection extends StatefulWidget {
+  const _DesktopVersionSection();
+
+  @override
+  State<_DesktopVersionSection> createState() => _DesktopVersionSectionState();
+}
+
+class _DesktopVersionSectionState extends State<_DesktopVersionSection> {
+  String _version = '';
+
+  @override
+  void initState() {
+    super.initState();
+    PackageInfo.fromPlatform().then((info) {
+      if (!mounted) return;
+      final build = info.buildNumber.trim();
+      setState(() {
+        _version = build.isNotEmpty
+            ? 'v${info.version} (+$build)'
+            : 'v${info.version}';
+      });
+    }).catchError((_) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return _SettingsSection(
+      title: '关于 PrismAura',
+      subtitle: 'Pure Lossless Music',
+      trailing: Text(
+        _version.isEmpty ? '—' : _version,
+        style: TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: p.textSecondary,
+        ),
       ),
     );
   }

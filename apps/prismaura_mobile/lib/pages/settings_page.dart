@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
 import '../state/app_providers.dart';
@@ -1177,10 +1178,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           ),
                         ),
                         const SizedBox(height: 2),
-                        Text(
-                          'v0.1.0 · Pure Lossless Music',
-                          style: TextStyle(fontSize: 12, color: p.textMuted),
-                        ),
+                        const _AppVersionSubtitle(),
                       ],
                     ),
                   ),
@@ -1629,6 +1627,39 @@ class _SettingsActionRow extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _AppVersionSubtitle extends StatefulWidget {
+  const _AppVersionSubtitle();
+
+  @override
+  State<_AppVersionSubtitle> createState() => _AppVersionSubtitleState();
+}
+
+class _AppVersionSubtitleState extends State<_AppVersionSubtitle> {
+  String _label = 'Pure Lossless Music';
+
+  @override
+  void initState() {
+    super.initState();
+    PackageInfo.fromPlatform().then((info) {
+      if (!mounted) return;
+      final build = info.buildNumber.trim();
+      final ver = build.isNotEmpty
+          ? 'v${info.version} (+$build)'
+          : 'v${info.version}';
+      setState(() => _label = '$ver · Pure Lossless Music');
+    }).catchError((_) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return Text(
+      _label,
+      style: TextStyle(fontSize: 12, color: p.textMuted),
     );
   }
 }

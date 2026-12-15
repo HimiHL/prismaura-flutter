@@ -175,6 +175,25 @@ class _CloudPageState extends ConsumerState<CloudPage> {
   @override
   Widget build(BuildContext context) {
     final p = PrismPalette.of(context);
+    // Auto-reload CloudPage whenever the active plugin's credentials or login
+    // account info change (including when logging in from SettingsPage).
+    ref.listen<PluginsState>(pluginsProvider, (prev, next) {
+      final id = _selectedPluginId;
+      if (id == null || prev == null) return;
+      final oldPl = prev.byId(id);
+      final newPl = next.byId(id);
+      if (newPl == null) return;
+      final varsChanged =
+          jsonEncode(oldPl?.userVariables ?? const {}) !=
+              jsonEncode(newPl.userVariables);
+      final becameLoggedIn =
+          prev.accounts[id]?.status != AccountStatus.authenticated &&
+              next.accounts[id]?.status == AccountStatus.authenticated;
+      if ((varsChanged || becameLoggedIn) && !_loading) {
+        _cache.remove(id);
+        _load(newPl, force: true);
+      }
+    });
     final plugins = ref
         .watch(pluginsProvider)
         .enabledPlugins
@@ -237,7 +256,10 @@ class _CloudPageState extends ConsumerState<CloudPage> {
                       context: context,
                       builder: (_) => QrLoginDialog(plugin: active),
                     );
-                    if (ok == true && mounted) _load(active, force: true);
+                    if (ok == true && mounted) {
+                      _cache.remove(active.id);
+                      _load(active, force: true);
+                    }
                   },
                 ),
               ],

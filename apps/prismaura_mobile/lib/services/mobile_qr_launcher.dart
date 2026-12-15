@@ -499,6 +499,10 @@ Future<QrActionResult> executeQrLoginAction({
     );
   }
 
+  // Give iOS/Android media gallery a brief window to index the newly saved QR
+  // card as the #1 newest photo before switching into QQ/WeChat/NetEase scanner.
+  await Future<void>.delayed(const Duration(milliseconds: 250));
+
   for (final uri in action.launchUris) {
     try {
       final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);

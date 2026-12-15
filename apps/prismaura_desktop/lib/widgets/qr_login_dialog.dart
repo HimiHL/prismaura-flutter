@@ -53,6 +53,10 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
       _session = null;
     });
     try {
+      final account = ref.read(pluginsProvider).accounts[widget.plugin.id];
+      if (account?.status != AccountStatus.authenticated) {
+        ref.read(pluginsProvider.notifier).clearPluginCookies(widget.plugin.id);
+      }
       final manager = ref.read(pluginManagerProvider);
       final session = await manager.getLoginSession(
         widget.plugin,
@@ -102,8 +106,13 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                 .read(pluginsProvider.notifier)
                 .updateUserVariables(widget.plugin.id, status.variables!);
           } else {
-            ref.read(pluginsProvider.notifier).refreshAccountInfo(widget.plugin.id);
+            ref
+                .read(pluginManagerProvider)
+                .invalidatePluginCaches(widget.plugin.id);
           }
+          await ref
+              .read(pluginsProvider.notifier)
+              .refreshAccountInfo(widget.plugin.id);
           if (mounted) {
             Navigator.of(context).pop(true);
           }
