@@ -121,8 +121,9 @@ class _CloudPageState extends ConsumerState<CloudPage> {
   }
 
   Future<void> _load(InstalledPlugin plugin, {bool force = false}) async {
-    final entry = _cache.putIfAbsent(plugin.id, () => _CloudPluginCache());
-    _hydrateFromDisk(plugin.id, entry);
+    final current = ref.read(pluginsProvider).byId(plugin.id) ?? plugin;
+    final entry = _cache.putIfAbsent(current.id, () => _CloudPluginCache());
+    _hydrateFromDisk(current.id, entry);
     final now = DateTime.now().millisecondsSinceEpoch;
     final hasFreshCache = switch (_section) {
       0 => entry.userPlaylists != null &&
@@ -134,33 +135,33 @@ class _CloudPageState extends ConsumerState<CloudPage> {
     };
     if (!force && hasFreshCache) {
       setState(() {
-        _selectedPluginId = plugin.id;
+        _selectedPluginId = current.id;
         _error = null;
         _loading = false;
       });
       return;
     }
     setState(() {
-      _selectedPluginId = plugin.id;
+      _selectedPluginId = current.id;
       _loading = true;
       _error = null;
     });
     final manager = ref.read(pluginManagerProvider);
     try {
       final ts = DateTime.now().millisecondsSinceEpoch;
-      if (_section == 0 && plugin.meta.capabilities.canShowUserPlaylists) {
-        final res = await manager.getUserPlaylists(plugin, forceRefresh: force);
+      if (_section == 0 && current.meta.capabilities.canShowUserPlaylists) {
+        final res = await manager.getUserPlaylists(current, forceRefresh: force);
         entry.userPlaylists = res.data;
         entry.userPlaylistsAtMs = ts;
-        _persistToDisk(plugin.id, entry);
-      } else if (_section == 1 && plugin.meta.capabilities.dailyRecommend) {
-        final res = await manager.getDailyRecommendations(plugin, forceRefresh: force);
+        _persistToDisk(current.id, entry);
+      } else if (_section == 1 && current.meta.capabilities.dailyRecommend) {
+        final res = await manager.getDailyRecommendations(current, forceRefresh: force);
         entry.dailyTracks = res.data;
         entry.dailyTracksAtMs = ts;
-        _persistToDisk(plugin.id, entry);
-      } else if (_section == 2 && plugin.meta.capabilities.personalRadar) {
+        _persistToDisk(current.id, entry);
+      } else if (_section == 2 && current.meta.capabilities.personalRadar) {
         final res = await manager.getPersonalRadar(
-          plugin,
+          current,
           page: 1,
           preheat: true,
           forceRefresh: force,
@@ -169,7 +170,7 @@ class _CloudPageState extends ConsumerState<CloudPage> {
         entry.radarTracksAtMs = ts;
         entry.radarNextPage = res.nextPage ?? 2;
         entry.radarEnded = res.isEnd;
-        _persistToDisk(plugin.id, entry);
+        _persistToDisk(current.id, entry);
       }
     } catch (e) {
       if (mounted) setState(() => _error = '$e');

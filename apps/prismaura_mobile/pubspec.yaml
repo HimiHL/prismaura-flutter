@@ -1,7 +1,7 @@
 name: prismaura_mobile
 description: PrismAura for iOS and Android. Apple-style shell over the shared PrismAura packages.
 publish_to: none
-version: 0.1.1+2
+version: 0.1.2+3
 
 resolution: workspace
 
