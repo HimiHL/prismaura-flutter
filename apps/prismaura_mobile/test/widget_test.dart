@@ -1,8 +1,13 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prismaura_mobile/shell/prism_tab_bar.dart';
+import 'package:prismaura_mobile/theme/aurora_themes.dart';
+import 'package:prismaura_mobile/widgets/media_card.dart';
 import 'package:prismaura_mobile/widgets/prism_ui.dart';
 import 'package:prismaura_mobile/widgets/word_lyric_view.dart';
 
@@ -45,5 +50,74 @@ void main() {
     expect(kLyricScrollDuration, const Duration(milliseconds: 520));
     expect(kDiscoverFreshTtlMs, 30 * 60 * 1000);
     expect(kDiscoverTagCacheLimit, 8);
+  });
+
+  testWidgets('PrismMediaCard play button triggers haptic, loading state, and dedupes taps',
+      (tester) async {
+    final haptics = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'HapticFeedback.vibrate') {
+          haptics.add(call.arguments?.toString() ?? '');
+        }
+        return null;
+      },
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    final completer = Completer<void>();
+    var playCalls = 0;
+
+    await tester.pumpWidget(
+      PrismTheme(
+        palette: PrismPalette.forId(AuroraThemeId.daybreak),
+        child: CupertinoApp(
+          home: CupertinoPageScaffold(
+            child: Center(
+              child: SizedBox(
+                width: 160,
+                child: PrismMediaCard(
+                  title: '测试歌单',
+                  artwork: null,
+                  onTap: () {},
+                  onPlayTap: () {
+                    playCalls++;
+                    return completer.future;
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byIcon(CupertinoIcons.play_fill), findsOneWidget);
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
+
+    await tester.tap(find.byIcon(CupertinoIcons.play_fill));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(playCalls, 1);
+    expect(haptics, contains('HapticFeedbackType.mediumImpact'));
+    expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+
+    // Duplicate tap while loading is ignored.
+    await tester.tap(find.byType(CupertinoActivityIndicator));
+    await tester.pump();
+    expect(playCalls, 1);
+
+    completer.complete();
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(CupertinoIcons.play_fill), findsOneWidget);
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
   });
 }

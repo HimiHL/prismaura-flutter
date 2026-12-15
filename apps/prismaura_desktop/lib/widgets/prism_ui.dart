@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -841,16 +843,49 @@ class PrismMediaCard extends StatefulWidget {
   final String? subtitle;
   final String? artwork;
   final VoidCallback onTap;
-  final VoidCallback? onPlayTap;
+  final FutureOr<void> Function()? onPlayTap;
   final bool circular;
 
   @override
   State<PrismMediaCard> createState() => _PrismMediaCardState();
 }
 
-class _PrismMediaCardState extends State<PrismMediaCard> {
+class _PrismMediaCardState extends State<PrismMediaCard>
+    with SingleTickerProviderStateMixin {
   bool _hover = false;
   bool _playHover = false;
+  bool _playPressed = false;
+  bool _playLoading = false;
+  late final AnimationController _rippleCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 440),
+  );
+
+  @override
+  void dispose() {
+    _rippleCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _handlePlayTap() async {
+    if (_playLoading) return;
+    HapticFeedback.lightImpact();
+    _rippleCtrl.forward(from: 0);
+    final cb = widget.onPlayTap;
+    if (cb == null) {
+      widget.onTap();
+      return;
+    }
+    final result = cb();
+    if (result is Future) {
+      if (mounted) setState(() => _playLoading = true);
+      try {
+        await result;
+      } finally {
+        if (mounted) setState(() => _playLoading = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -899,7 +934,7 @@ class _PrismMediaCardState extends State<PrismMediaCard> {
                     ),
                     AnimatedOpacity(
                       duration: const Duration(milliseconds: 150),
-                      opacity: _hover ? 1 : 0,
+                      opacity: (_hover || _playLoading) ? 1 : 0,
                       child: Container(
                         decoration: BoxDecoration(
                           borderRadius:
@@ -914,31 +949,95 @@ class _PrismMediaCardState extends State<PrismMediaCard> {
                           onExit: (_) => setState(() => _playHover = false),
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: widget.onPlayTap ?? widget.onTap,
-                            child: AnimatedScale(
-                              duration: const Duration(milliseconds: 120),
-                              scale: _playHover ? 1.12 : 1.0,
-                              child: Container(
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: p.accent,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color:
-                                          Colors.black.withValues(alpha: 0.25),
-                                      blurRadius: 10,
+                            onTapDown: (_) =>
+                                setState(() => _playPressed = true),
+                            onTapUp: (_) =>
+                                setState(() => _playPressed = false),
+                            onTapCancel: () =>
+                                setState(() => _playPressed = false),
+                            onTap: _handlePlayTap,
+                            child: SizedBox(
+                              width: 38,
+                              height: 38,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                clipBehavior: Clip.none,
+                                children: [
+                                  AnimatedBuilder(
+                                    animation: _rippleCtrl,
+                                    builder: (context, _) {
+                                      final t = _rippleCtrl.value;
+                                      if (t <= 0 || t >= 1) {
+                                        return const SizedBox.shrink();
+                                      }
+                                      final eased =
+                                          Curves.easeOutCubic.transform(t);
+                                      return Transform.scale(
+                                        scale: 1.0 + eased * 0.65,
+                                        child: Container(
+                                          width: 38,
+                                          height: 38,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: p.accent.withValues(
+                                                alpha: (1 - eased) * 0.8,
+                                              ),
+                                              width: 2.2,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  AnimatedScale(
+                                    duration: const Duration(milliseconds: 140),
+                                    curve: Curves.easeOutBack,
+                                    scale: _playPressed
+                                        ? 0.86
+                                        : (_playHover ? 1.12 : 1.0),
+                                    child: Container(
+                                      width: 38,
+                                      height: 38,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: p.accent,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black
+                                                .withValues(alpha: 0.25),
+                                            blurRadius: 10,
+                                          ),
+                                        ],
+                                      ),
+                                      child: AnimatedSwitcher(
+                                        duration:
+                                            const Duration(milliseconds: 150),
+                                        child: _playLoading
+                                            ? SizedBox(
+                                                key: const ValueKey('loading'),
+                                                width: 16,
+                                                height: 16,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                  color: p.isDark
+                                                      ? const Color(0xFF141416)
+                                                      : Colors.white,
+                                                ),
+                                              )
+                                            : Icon(
+                                                Icons.play_arrow_rounded,
+                                                key: const ValueKey('play'),
+                                                color: p.isDark
+                                                    ? const Color(0xFF141416)
+                                                    : Colors.white,
+                                                size: 22,
+                                              ),
+                                      ),
                                     ),
-                                  ],
-                                ),
-                                child: Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: p.isDark
-                                      ? const Color(0xFF141416)
-                                      : Colors.white,
-                                  size: 22,
-                                ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),

@@ -809,6 +809,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   bool _fetchingRadar = false;
   bool _fetchingRadio = false;
   int _radioPluginCursor = 0;
+  int _radioConsecutiveSkips = 0;
+  static const int _maxRadioConsecutiveSkips = 5;
   final Map<String, int> _radioConsecutiveFailures = {};
   List<String> _radioRecentFingerprints = [];
   static const String _radioRecentKvKey = 'aurora_radio_recent_v1';
@@ -1159,11 +1161,43 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
 
   List<MusicItem> _collectFamiliarPool() {
     final lib = _ref.read(libraryProvider);
-    final pool = <MusicItem>[
+    final pluginsState = _ref.read(pluginsProvider);
+    final enabledById = {
+      for (final p in pluginsState.enabledPlugins) p.id: p,
+    };
+    final enabledByPlatform = <String, InstalledPlugin>{};
+    for (final p in pluginsState.enabledPlugins) {
+      final key = p.platform.trim().toLowerCase();
+      if (key.isNotEmpty) enabledByPlatform.putIfAbsent(key, () => p);
+    }
+
+    bool canPlay(InstalledPlugin p) {
+      if (p.meta.capabilities.media) return true;
+      return pluginsState.enabledPlugins
+          .any((lx) => lx.meta.supportsLxPlatform(p.platform));
+    }
+
+    final raw = <MusicItem>[
       ...lib.favorites,
       ...lib.history,
       for (final pl in lib.playlists) ...pl.tracks,
     ];
+    final pool = <MusicItem>[];
+    for (final item in raw) {
+      final direct = enabledById[item.pluginId];
+      if (direct != null) {
+        if (canPlay(direct)) pool.add(item);
+        continue;
+      }
+      // If user deleted & re-imported a subscription, rebind old pluginId by platform name.
+      final rawPlat = item.raw['platform']?.toString().trim().toLowerCase() ?? '';
+      final rebound = rawPlat.isNotEmpty ? enabledByPlatform[rawPlat] : null;
+      if (rebound != null && canPlay(rebound)) {
+        pool.add(item.copyWith(pluginId: rebound.id));
+      } else if (item.url != null && item.url!.isNotEmpty) {
+        pool.add(item);
+      }
+    }
     return pool;
   }
 
@@ -2053,6 +2087,19 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       _recordRadioPlayed(track);
       if (source == null || source.url.isEmpty) {
         _switching = false;
+        if (_queue.isAuroraRadio &&
+            !_userPaused &&
+            _queue.tracks.length > 1 &&
+            _radioConsecutiveSkips < _maxRadioConsecutiveSkips) {
+          _radioConsecutiveSkips++;
+          _radioConsecutiveFailures[track.pluginId] =
+              (_radioConsecutiveFailures[track.pluginId] ?? 0) + 1;
+          debugPrint(
+            '[PrismAura Radio] unplayable "${track.title}" -> auto-skipping ($_radioConsecutiveSkips/$_maxRadioConsecutiveSkips)',
+          );
+          unawaited(next(userInitiated: false));
+          return;
+        }
         state = state.copyWith(
           isBuffering: false,
           lyricsLoading: false,
@@ -2072,6 +2119,19 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         if (isDrm) {
           _prefetchPool.remove(poolKey);
           _switching = false;
+          if (_queue.isAuroraRadio &&
+              !_userPaused &&
+              _queue.tracks.length > 1 &&
+              _radioConsecutiveSkips < _maxRadioConsecutiveSkips) {
+            _radioConsecutiveSkips++;
+            _radioConsecutiveFailures[track.pluginId] =
+                (_radioConsecutiveFailures[track.pluginId] ?? 0) + 1;
+            debugPrint(
+              '[PrismAura Radio] DRM-protected "${track.title}" -> auto-skipping ($_radioConsecutiveSkips/$_maxRadioConsecutiveSkips)',
+            );
+            unawaited(next(userInitiated: false));
+            return;
+          }
           state = state.copyWith(
             isPlaying: false,
             isBuffering: false,
@@ -2114,6 +2174,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         // Ensure libmpv unpauses cleanly even if a prior pause() or EOF state raced with open().
         await _player.play();
         _wasPlaying = true;
+        _radioConsecutiveSkips = 0;
         _clearNetworkRecovery(resetAttempts: true);
         state = state.copyWith(isPlaying: true, isBuffering: false);
         if (!fromDiskCache && _diskCache.enabled) {

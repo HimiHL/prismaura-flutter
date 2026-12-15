@@ -193,6 +193,7 @@ class _FakeJsEngine implements JsEngine {
   Duration discoveryDelay = Duration.zero;
   String? slowTrackId;
   Duration slowTrackDelay = Duration.zero;
+  final Set<String> unplayableTrackIds = {};
   int mediaSourceCalls = 0;
   int radarCalls = 0;
   List<Map<String, dynamic>> discoveryTracks = const [];
@@ -249,6 +250,9 @@ class _FakeJsEngine implements JsEngine {
       }
       if (offline) {
         throw StateError('Network unreachable');
+      }
+      if (unplayableTrackIds.contains(track['id']?.toString())) {
+        return null;
       }
       return {
         'url': 'https://cdn.example.com/${track['id']}_$quality.mp3',
@@ -1184,6 +1188,60 @@ void main() {
         expect(container.read(playbackProvider).activeQuality, 'high');
         expect(container.read(playbackProvider).isPlaying, isTrue);
         expect(container.read(playbackProvider).errorMessage, isNull);
+      },
+    );
+
+    testWidgets(
+      'Aurora Radio filters deleted-plugin tracks and auto-skips unplayable tracks seamlessly',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        // Favorite from a deleted/missing plugin must be filtered out of radio pool.
+        container.read(libraryProvider.notifier).toggleFavorite(
+              const MusicItem(
+                id: 'dead1',
+                pluginId: 'deleted_plugin_xyz',
+                title: 'Deleted Source Song',
+                artist: 'Ghost',
+              ),
+            );
+        container.read(libraryProvider.notifier).toggleFavorite(_track('bad1', 'VIP Unplayable'));
+        container.read(libraryProvider.notifier).toggleFavorite(_track('good1', 'Playable Gem'));
+
+        js.discoveryOffline = true;
+        js.unplayableTrackIds.add('bad1');
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue(
+          [_track('bad1', 'VIP Unplayable'), _track('good1', 'Playable Gem')],
+          startIndex: 0,
+          isAuroraRadio: true,
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+
+        // Radio must automatically skip 'bad1' and play 'good1' with zero error toast!
+        expect(container.read(playbackProvider).currentTrack?.id, 'good1');
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(container.read(playbackProvider).errorMessage, isNull);
+
+        // Verify startAuroraRadio excludes the deleted_plugin_xyz track.
+        await notifier.toggleAuroraRadio(); // turn off so startAuroraRadio composes fresh
+        await notifier.startAuroraRadio();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          container.read(playbackProvider).queue.any((t) => t.id == 'dead1'),
+          isFalse,
+        );
+        expect(container.read(playbackProvider).currentTrack?.id, 'good1');
+        expect(container.read(playbackProvider).isPlaying, isTrue);
       },
     );
   });
