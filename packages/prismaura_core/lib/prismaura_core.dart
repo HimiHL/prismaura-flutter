@@ -16,3 +16,4 @@ export 'src/plugin/media_source_cache.dart';
 export 'src/plugin/plugin_bridge.dart';
 export 'src/plugin/plugin_manager.dart';
 export 'src/plugin/semver.dart';
+export 'src/update/app_update_service.dart';

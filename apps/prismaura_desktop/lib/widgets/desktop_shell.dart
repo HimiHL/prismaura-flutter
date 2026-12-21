@@ -14,6 +14,7 @@ import '../pages/mv_player_page.dart';
 import '../pages/now_playing_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
+import '../services/desktop_lyrics_service.dart';
 import '../services/desktop_media_controls_service.dart';
 import '../services/desktop_tray_service.dart';
 import '../state/app_providers.dart';
@@ -31,8 +32,11 @@ class DesktopShell extends ConsumerStatefulWidget {
 class _DesktopShellState extends ConsumerState<DesktopShell> {
   int _navIndex = 0;
   bool _showQueueDrawer = false;
+  bool _desktopLyricsVisible = false;
+  bool _desktopLyricsLocked = false;
   DesktopTrayService? _trayService;
   DesktopMediaControlsService? _mediaControls;
+  DesktopLyricsService? _desktopLyrics;
 
   static const _pages = [
     DiscoverPage(),
@@ -77,13 +81,60 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       );
     }));
 
+    final lyricsService = DesktopLyricsService(
+      storage: ref.read(storageProvider),
+      onPrev: () => ref.read(playbackProvider.notifier).previous(),
+      onTogglePlayPause: () =>
+          ref.read(playbackProvider.notifier).togglePlayPause(),
+      onNext: () => ref.read(playbackProvider.notifier).next(),
+      onStateChanged: () {
+        final svc = _desktopLyrics;
+        if (svc == null) return;
+        _trayService?.updateDesktopLyrics(
+          visible: svc.visible,
+          locked: svc.locked,
+        );
+        if (mounted) {
+          setState(() {
+            _desktopLyricsVisible = svc.visible;
+            _desktopLyricsLocked = svc.locked;
+          });
+        }
+      },
+    );
+    _desktopLyrics = lyricsService;
+    unawaited(lyricsService.init().then((_) {
+      if (!mounted) return;
+      final pb = ref.read(playbackProvider);
+      lyricsService.syncFromPlayback(
+        lyrics: pb.lyrics,
+        position: pb.position,
+        lyricOffsetMs: pb.lyricOffsetMs,
+        isPlaying: pb.isPlaying,
+        currentTrack: pb.currentTrack,
+      );
+      _trayService?.updateDesktopLyrics(
+        visible: lyricsService.visible,
+        locked: lyricsService.locked,
+      );
+      setState(() {
+        _desktopLyricsVisible = lyricsService.visible;
+        _desktopLyricsLocked = lyricsService.locked;
+      });
+    }));
+
     final tray = DesktopTrayService(
       shouldCloseToTray: () => ref.read(settingsProvider).closeToTray,
       onTogglePlayPause: () =>
           ref.read(playbackProvider.notifier).togglePlayPause(),
       onPrev: () => ref.read(playbackProvider.notifier).previous(),
       onNext: () => ref.read(playbackProvider.notifier).next(),
+      onToggleDesktopLyrics: () =>
+          unawaited(_desktopLyrics?.toggleVisible()),
+      onToggleDesktopLyricsLock: () =>
+          unawaited(_desktopLyrics?.toggleLocked()),
       onBeforeQuit: () async {
+        await _desktopLyrics?.dispose();
         await _mediaControls?.dispose();
         await ref.read(playerEngineProvider).dispose();
         await ref.read(jsEngineProvider).dispose();
@@ -98,6 +149,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         artist: pb.currentTrack?.artist,
         isPlaying: pb.isPlaying,
       );
+      tray.updateDesktopLyrics(
+        visible: _desktopLyrics?.visible ?? false,
+        locked: _desktopLyrics?.locked ?? false,
+      );
     }));
   }
 
@@ -106,6 +161,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   @override
   void dispose() {
     _errorDismissTimer?.cancel();
+    unawaited(_desktopLyrics?.dispose());
     unawaited(_mediaControls?.dispose());
     _trayService?.disposeTray();
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
@@ -207,6 +263,28 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
           album: next.$3,
           artwork: next.$4,
           isPlaying: next.$5,
+        );
+      },
+    );
+
+    // Push active lyric line to native floating desktop lyrics window (deduped in service).
+    ref.listen<(List<LyricLine>, Duration, int, bool, MusicItem?)>(
+      playbackProvider.select(
+        (s) => (
+          s.lyrics,
+          s.position,
+          s.lyricOffsetMs,
+          s.isPlaying,
+          s.currentTrack,
+        ),
+      ),
+      (_, next) {
+        _desktopLyrics?.syncFromPlayback(
+          lyrics: next.$1,
+          position: next.$2,
+          lyricOffsetMs: next.$3,
+          isPlaying: next.$4,
+          currentTrack: next.$5,
         );
       },
     );
@@ -474,6 +552,12 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
               showQueueDrawer: _showQueueDrawer,
               onToggleQueue: () =>
                   setState(() => _showQueueDrawer = !_showQueueDrawer),
+              desktopLyricsVisible: _desktopLyricsVisible,
+              desktopLyricsLocked: _desktopLyricsLocked,
+              onToggleDesktopLyrics: () =>
+                  unawaited(_desktopLyrics?.toggleVisible()),
+              onToggleDesktopLyricsLock: () =>
+                  unawaited(_desktopLyrics?.toggleLocked()),
             ),
           ],
         ),
@@ -655,10 +739,18 @@ class _BottomDock extends ConsumerWidget {
   const _BottomDock({
     required this.showQueueDrawer,
     required this.onToggleQueue,
+    required this.desktopLyricsVisible,
+    required this.desktopLyricsLocked,
+    required this.onToggleDesktopLyrics,
+    required this.onToggleDesktopLyricsLock,
   });
 
   final bool showQueueDrawer;
   final VoidCallback onToggleQueue;
+  final bool desktopLyricsVisible;
+  final bool desktopLyricsLocked;
+  final VoidCallback onToggleDesktopLyrics;
+  final VoidCallback onToggleDesktopLyricsLock;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -961,6 +1053,62 @@ class _BottomDock extends ConsumerWidget {
                             );
                           },
                         ),
+                        if (Platform.isWindows || Platform.isMacOS)
+                          Tooltip(
+                            message: desktopLyricsVisible
+                                ? (desktopLyricsLocked
+                                    ? '桌面歌词已锁定（左键关闭，右键解锁穿透）'
+                                    : '关闭桌面歌词（右键锁定点击穿透）')
+                                : '开启桌面歌词（支持拖动与点击穿透）',
+                            child: GestureDetector(
+                              onSecondaryTap: onToggleDesktopLyricsLock,
+                              child: IconButton(
+                                icon: Stack(
+                                  clipBehavior: Clip.none,
+                                  alignment: Alignment.center,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 4, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: desktopLyricsVisible
+                                              ? p.accent
+                                              : p.textSecondary
+                                                  .withValues(alpha: 0.65),
+                                          width: 1.2,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        '词',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          height: 1.1,
+                                          color: desktopLyricsVisible
+                                              ? p.accent
+                                              : p.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                    if (desktopLyricsVisible &&
+                                        desktopLyricsLocked)
+                                      Positioned(
+                                        right: -5,
+                                        top: -5,
+                                        child: Icon(
+                                          Icons.lock_rounded,
+                                          size: 10,
+                                          color: p.accent,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                onPressed: onToggleDesktopLyrics,
+                              ),
+                            ),
+                          ),
                         IconButton(
                           tooltip: '全屏极光词页',
                           icon: Icon(Icons.lyrics_outlined,

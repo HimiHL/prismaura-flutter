@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -10,7 +11,16 @@ import 'package:prismaura_core/prismaura_core.dart';
 class PrismauraPlayerEngine {
   PrismauraPlayerEngine({
     LocalAudioStreamProxy? streamProxy,
-  }) : _proxy = streamProxy ?? LocalAudioStreamProxy();
+  }) : _proxy = streamProxy ?? LocalAudioStreamProxy() {
+    _proxy.onUpstreamError = (targetUrl, statusCode, message) {
+      if (_activeProxyTargetUrl == targetUrl && !_errorCtrl.isClosed) {
+        _errorCtrl.add('Proxy upstream error ($statusCode): $message');
+      }
+    };
+  }
+
+  static bool get _isDesktop =>
+      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
   static bool _mediaKitInitialized = false;
 
@@ -39,6 +49,7 @@ class PrismauraPlayerEngine {
   double _cachedVolume = 85;
   String _lastDemuxerLavfOpts = '';
   bool _repeatOne = false;
+  String? _activeProxyTargetUrl;
 
   static const String _httpReconnectLavfOpts =
       'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,rw_timeout=8000000';
@@ -46,19 +57,21 @@ class PrismauraPlayerEngine {
   Player _ensureAudioPlayer() {
     if (_audioPlayer != null) return _audioPlayer!;
     ensureInitialized();
+    final bufferBytes =
+        _isDesktop ? 64 * 1024 * 1024 : 32 * 1024 * 1024;
     final p = Player(
-      configuration: const PlayerConfiguration(
+      configuration: PlayerConfiguration(
         title: 'PrismAura',
         osc: false,
-        bufferSize: 20 * 1024 * 1024,
+        bufferSize: bufferBytes,
       ),
     );
     _audioPlayer = p;
     p.setVolume(_cachedVolume);
     p.setPlaylistMode(_repeatOne ? PlaylistMode.single : PlaylistMode.none);
-    // Cap libmpv read-ahead to ~60s ahead (20 MiB max, 12 MiB back-buffer)
-    // so short 3-15s dead zones (elevators/subways/Wi-Fi->5G handoff) play
-    // smoothly from RAM without stalling even for lossless FLAC streams.
+    // Pre-buffer full tracks into RAM (64 MiB / 300s on desktop, 32 MiB / 180s
+    // on mobile) so signed CDN URLs (e.g. QQ vkey) expire safely AFTER the whole
+    // track is already buffered locally, preventing mid-song drops/auto-pauses.
     unawaited(_configureReadAheadCache(p.platform));
     _audioSubs.addAll([
       p.stream.playing.listen(_playingCtrl.add),
@@ -137,8 +150,10 @@ class PrismauraPlayerEngine {
     Map<String, String> headers = isRemote ? source.effectiveHeaders : const {};
 
     var targetLavfOpts = '';
+    _activeProxyTargetUrl = null;
     if (isRemote && source.ekey != null && source.ekey!.trim().isNotEmpty) {
       final cipher = Qmc2Cipher.fromEkey(source.ekey!);
+      _activeProxyTargetUrl = source.url;
       openUrl = await _proxy.register(
         targetUrl: source.url,
         headers: headers,
@@ -276,10 +291,22 @@ class PrismauraPlayerEngine {
     await _setMpvProperty(platform, 'cache', 'yes');
     await _setMpvProperty(platform, 'cache-pause-initial', 'no');
     await _setMpvProperty(platform, 'cache-pause-wait', '0.2');
-    await _setMpvProperty(platform, 'cache-secs', '60');
-    await _setMpvProperty(platform, 'demuxer-readahead-secs', '60');
-    await _setMpvProperty(platform, 'demuxer-max-bytes', '20971520');
-    await _setMpvProperty(platform, 'demuxer-max-back-bytes', '12582912');
+    await _setMpvProperty(platform, 'cache-secs', _isDesktop ? '300' : '180');
+    await _setMpvProperty(
+      platform,
+      'demuxer-readahead-secs',
+      _isDesktop ? '300' : '180',
+    );
+    await _setMpvProperty(
+      platform,
+      'demuxer-max-bytes',
+      _isDesktop ? '67108864' : '33554432',
+    );
+    await _setMpvProperty(
+      platform,
+      'demuxer-max-back-bytes',
+      _isDesktop ? '20971520' : '12582912',
+    );
   }
 
   Future<void> _setMpvProperty(

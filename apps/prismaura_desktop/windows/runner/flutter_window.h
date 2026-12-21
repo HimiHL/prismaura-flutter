@@ -9,6 +9,7 @@
 
 #include <memory>
 
+#include "desktop_lyrics_window.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -35,6 +36,11 @@ class FlutterWindow : public Win32Window {
   // Native Win32 global media key channel (zero external dependencies).
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       media_key_channel_;
+
+  // Native Win32 layered desktop lyrics overlay + channel.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      desktop_lyrics_channel_;
+  std::unique_ptr<DesktopLyricsWindow> desktop_lyrics_window_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

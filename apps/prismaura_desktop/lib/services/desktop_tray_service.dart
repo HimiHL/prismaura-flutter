@@ -16,6 +16,8 @@ class DesktopTrayService with WindowListener {
     required this.onPrev,
     required this.onNext,
     required this.onBeforeQuit,
+    this.onToggleDesktopLyrics,
+    this.onToggleDesktopLyricsLock,
   });
 
   final bool Function() shouldCloseToTray;
@@ -23,18 +25,24 @@ class DesktopTrayService with WindowListener {
   final VoidCallback onPrev;
   final VoidCallback onNext;
   final Future<void> Function() onBeforeQuit;
+  final VoidCallback? onToggleDesktopLyrics;
+  final VoidCallback? onToggleDesktopLyricsLock;
 
   TrayIcon? _trayIcon;
   Image? _icon;
   Menu? _menu;
   MenuItem? _nowPlayingItem;
   MenuItem? _playPauseItem;
+  MenuItem? _lyricsVisibleItem;
+  MenuItem? _lyricsLockItem;
   final List<MenuItem> _managedItems = [];
 
   bool _initialized = false;
   bool _quitting = false;
   String? _lastTrackSummary;
   bool? _lastPlaying;
+  bool? _lastLyricsVisible;
+  bool? _lastLyricsLocked;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -91,6 +99,21 @@ class DesktopTrayService with WindowListener {
         _playPauseItem = _addItem(menu, '播放', onClick: onTogglePlayPause);
         _addItem(menu, '上一首', onClick: onPrev);
         _addItem(menu, '下一首', onClick: onNext);
+        if (onToggleDesktopLyrics != null) {
+          menu.addSeparator();
+          _lyricsVisibleItem = _addItem(
+            menu,
+            '显示桌面歌词',
+            onClick: onToggleDesktopLyrics,
+          );
+          if (onToggleDesktopLyricsLock != null) {
+            _lyricsLockItem = _addItem(
+              menu,
+              '锁定桌面歌词',
+              onClick: onToggleDesktopLyricsLock,
+            );
+          }
+        }
         menu.addSeparator();
 
         _addItem(
@@ -170,6 +193,20 @@ class DesktopTrayService with WindowListener {
     }
   }
 
+  void updateDesktopLyrics({
+    required bool visible,
+    required bool locked,
+  }) {
+    if (_lastLyricsVisible != visible) {
+      _lastLyricsVisible = visible;
+      _lyricsVisibleItem?.label = visible ? '隐藏桌面歌词' : '显示桌面歌词';
+    }
+    if (_lastLyricsLocked != locked) {
+      _lastLyricsLocked = locked;
+      _lyricsLockItem?.label = locked ? '解锁桌面歌词' : '锁定桌面歌词';
+    }
+  }
+
   Future<void> showWindow() async {
     final minimized = await windowManager.isMinimized();
     if (minimized) {
@@ -245,6 +282,8 @@ class DesktopTrayService with WindowListener {
     _managedItems.clear();
     _nowPlayingItem = null;
     _playPauseItem = null;
+    _lyricsVisibleItem = null;
+    _lyricsLockItem = null;
     try {
       _icon?.dispose();
     } catch (_) {}

@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:prismaura_core/prismaura_core.dart';
 
 import '../state/app_providers.dart';
@@ -1196,6 +1197,8 @@ class _DesktopVersionSection extends StatefulWidget {
 
 class _DesktopVersionSectionState extends State<_DesktopVersionSection> {
   String _version = '';
+  String _rawVersion = '0.0.0';
+  bool _checking = false;
 
   @override
   void initState() {
@@ -1204,6 +1207,7 @@ class _DesktopVersionSectionState extends State<_DesktopVersionSection> {
       if (!mounted) return;
       final build = info.buildNumber.trim();
       setState(() {
+        _rawVersion = info.version.trim();
         _version = build.isNotEmpty
             ? 'v${info.version} (+$build)'
             : 'v${info.version}';
@@ -1211,19 +1215,222 @@ class _DesktopVersionSectionState extends State<_DesktopVersionSection> {
     }).catchError((_) {});
   }
 
+  Future<void> _checkUpdate() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final service = AppUpdateService();
+      final info = await service.checkForUpdate(currentVersion: _rawVersion);
+      if (!mounted) return;
+      if (!info.hasUpdate) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('当前已是最新版本 (v${info.currentVersion})')),
+        );
+        return;
+      }
+      await _showUpdateDialog(service, info);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('检查更新失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _showUpdateDialog(
+    AppUpdateService service,
+    AppUpdateInfo info,
+  ) async {
+    final asset = info.asset;
+    var downloading = false;
+    var received = 0;
+    var total = asset?.sizeBytes ?? 0;
+    String? errMsg;
+    UpdateCancelToken? cancelToken;
+
+    String fmtMb(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final p = PrismPalette.of(ctx);
+          final progress =
+              total > 0 ? (received / total).clamp(0.0, 1.0) : null;
+          return AlertDialog(
+            title: Text('发现新版本 ${info.tagName}'),
+            content: SizedBox(
+              width: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '当前版本 v${info.currentVersion} → 最新版本 v${info.latestVersion}',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    asset != null
+                        ? '安装包：${asset.name}${asset.sizeBytes > 0 ? ' (${fmtMb(asset.sizeBytes)} MB)' : ''}\n下载通道：gh-proxy.com 加速代理'
+                        : '当前平台暂无预构建安装包，可前往 GitHub Release 页面查看',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                  if (info.releaseNotes.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 160),
+                      child: SingleChildScrollView(
+                        child: Text(
+                          info.releaseNotes,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.45,
+                            color: p.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (downloading) ...[
+                    const SizedBox(height: 14),
+                    LinearProgressIndicator(value: progress),
+                    const SizedBox(height: 6),
+                    Text(
+                      total > 0
+                          ? '正在通过 gh-proxy.com 下载：${fmtMb(received)} / ${fmtMb(total)} MB (${((progress ?? 0) * 100).toStringAsFixed(0)}%)'
+                          : '正在通过 gh-proxy.com 下载：${fmtMb(received)} MB…',
+                      style: TextStyle(fontSize: 12, color: p.textMuted),
+                    ),
+                  ],
+                  if (errMsg != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      errMsg!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFEF4444),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              PrismButton(
+                label: downloading ? '取消下载' : '稍后',
+                compact: true,
+                onPressed: () {
+                  cancelToken?.cancel();
+                  Navigator.pop(ctx);
+                },
+              ),
+              if (!downloading)
+                PrismButton(
+                  label: asset != null ? '立即下载更新' : '打开 Release 页面',
+                  primary: true,
+                  compact: true,
+                  onPressed: () async {
+                    if (asset == null) {
+                      if (Platform.isWindows) {
+                        await Process.start(
+                          'cmd',
+                          ['/c', 'start', '', info.releasePageUrl],
+                          mode: ProcessStartMode.detached,
+                        );
+                      } else if (Platform.isMacOS) {
+                        await Process.start(
+                          'open',
+                          [info.releasePageUrl],
+                          mode: ProcessStartMode.detached,
+                        );
+                      }
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      return;
+                    }
+                    final token = UpdateCancelToken();
+                    cancelToken = token;
+                    setDlg(() {
+                      downloading = true;
+                      received = 0;
+                      errMsg = null;
+                    });
+                    try {
+                      final dir = await getTemporaryDirectory();
+                      final savePath =
+                          '${dir.path}${Platform.pathSeparator}${asset.name}';
+                      final file = await service.downloadAsset(
+                        asset,
+                        savePath,
+                        cancelToken: token,
+                        onProgress: (r, t) {
+                          if (!ctx.mounted) return;
+                          setDlg(() {
+                            received = r;
+                            if (t > 0) total = t;
+                          });
+                        },
+                      );
+                      if (!ctx.mounted) return;
+                      Navigator.pop(ctx);
+                      if (Platform.isWindows &&
+                          file.path.toLowerCase().endsWith('.msi')) {
+                        await Process.start(
+                          'msiexec',
+                          ['/i', file.path],
+                          mode: ProcessStartMode.detached,
+                        );
+                      } else if (Platform.isWindows) {
+                        await Process.start(
+                          'explorer',
+                          ['/select,${file.path}'],
+                          mode: ProcessStartMode.detached,
+                        );
+                      } else if (Platform.isMacOS) {
+                        await Process.start(
+                          'open',
+                          [file.path],
+                          mode: ProcessStartMode.detached,
+                        );
+                      }
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('安装包已就绪：${asset.name}')),
+                        );
+                      }
+                    } catch (e) {
+                      if (token.isCancelled || !ctx.mounted) return;
+                      setDlg(() {
+                        downloading = false;
+                        errMsg = '下载失败：$e';
+                      });
+                    }
+                  },
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final p = PrismPalette.of(context);
     return _SettingsSection(
       title: '关于 PrismAura',
-      subtitle: 'Pure Lossless Music',
-      trailing: Text(
-        _version.isEmpty ? '—' : _version,
-        style: TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w600,
-          color: p.textSecondary,
-        ),
+      subtitle: 'Pure Lossless Music · ${_version.isEmpty ? '—' : _version}',
+      trailing: PrismButton(
+        icon: Icons.system_update_alt_rounded,
+        label: _checking ? '检查中…' : '检查更新',
+        compact: true,
+        onPressed: _checking ? null : _checkUpdate,
       ),
     );
   }

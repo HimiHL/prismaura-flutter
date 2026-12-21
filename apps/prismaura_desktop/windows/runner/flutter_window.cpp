@@ -1,8 +1,56 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return L"";
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return L"";
+  std::wstring out(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      out.data(), needed);
+  return out;
+}
+
+const flutter::EncodableValue* MapLookup(const flutter::EncodableMap& map,
+                                         const char* key) {
+  auto it = map.find(flutter::EncodableValue(std::string(key)));
+  return it == map.end() ? nullptr : &it->second;
+}
+
+std::string MapString(const flutter::EncodableMap& map, const char* key) {
+  const auto* v = MapLookup(map, key);
+  if (v == nullptr) return "";
+  if (const auto* s = std::get_if<std::string>(v)) return *s;
+  return "";
+}
+
+bool MapBool(const flutter::EncodableMap& map, const char* key, bool fallback) {
+  const auto* v = MapLookup(map, key);
+  if (v == nullptr) return fallback;
+  if (const auto* b = std::get_if<bool>(v)) return *b;
+  return fallback;
+}
+
+std::optional<double> MapDouble(const flutter::EncodableMap& map,
+                                const char* key) {
+  const auto* v = MapLookup(map, key);
+  if (v == nullptr) return std::nullopt;
+  if (const auto* d = std::get_if<double>(v)) return *d;
+  if (const auto* i = std::get_if<int32_t>(v)) return static_cast<double>(*i);
+  if (const auto* i64 = std::get_if<int64_t>(v)) {
+    return static_cast<double>(*i64);
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -42,6 +90,77 @@ bool FlutterWindow::OnCreate() {
     RegisterHotKey(hwnd, 9004, MOD_NOREPEAT, VK_MEDIA_STOP);
   }
 
+  desktop_lyrics_window_ = std::make_unique<DesktopLyricsWindow>();
+  desktop_lyrics_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "prismaura/desktop_lyrics",
+          &flutter::StandardMethodCodec::GetInstance());
+  desktop_lyrics_window_->SetActionCallback(
+      [this](const std::string& action, double x, double y, bool locked) {
+        if (!desktop_lyrics_channel_) return;
+        flutter::EncodableMap payload;
+        payload[flutter::EncodableValue("action")] =
+            flutter::EncodableValue(action);
+        if (action == "position") {
+          payload[flutter::EncodableValue("x")] = flutter::EncodableValue(x);
+          payload[flutter::EncodableValue("y")] = flutter::EncodableValue(y);
+        } else if (action == "lock") {
+          payload[flutter::EncodableValue("locked")] =
+              flutter::EncodableValue(locked);
+        }
+        desktop_lyrics_channel_->InvokeMethod(
+            "onAction",
+            std::make_unique<flutter::EncodableValue>(std::move(payload)));
+      });
+  desktop_lyrics_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (!desktop_lyrics_window_) {
+          result->Success(flutter::EncodableValue(false));
+          return;
+        }
+        const auto* args_map =
+            call.arguments()
+                ? std::get_if<flutter::EncodableMap>(call.arguments())
+                : nullptr;
+        const flutter::EncodableMap empty;
+        const auto& args = args_map != nullptr ? *args_map : empty;
+        const std::string& method = call.method_name();
+        if (method == "show") {
+          const auto x = MapDouble(args, "x");
+          const auto y = MapDouble(args, "y");
+          const double font_size = MapDouble(args, "fontSize").value_or(28.0);
+          const bool locked = MapBool(args, "locked", false);
+          const bool two_lines = MapBool(args, "twoLines", true);
+          desktop_lyrics_window_->Show(
+              x.has_value() && y.has_value(),
+              static_cast<int>(x.value_or(0)), static_cast<int>(y.value_or(0)),
+              font_size, locked, two_lines);
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "hide") {
+          desktop_lyrics_window_->Hide();
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "setLocked") {
+          desktop_lyrics_window_->SetLocked(MapBool(args, "locked", false));
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "setFontSize") {
+          desktop_lyrics_window_->SetFontSize(
+              MapDouble(args, "fontSize").value_or(28.0));
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "updateLyric") {
+          desktop_lyrics_window_->UpdateLyric(
+              Utf8ToWide(MapString(args, "primary")),
+              Utf8ToWide(MapString(args, "secondary")),
+              MapBool(args, "isPlaying", false),
+              MapBool(args, "twoLines", true));
+          result->Success(flutter::EncodableValue(true));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -62,6 +181,11 @@ void FlutterWindow::OnDestroy() {
     UnregisterHotKey(hwnd, 9003);
     UnregisterHotKey(hwnd, 9004);
   }
+  if (desktop_lyrics_window_) {
+    desktop_lyrics_window_->Destroy();
+    desktop_lyrics_window_.reset();
+  }
+  desktop_lyrics_channel_.reset();
   media_key_channel_.reset();
 
   if (flutter_controller_) {

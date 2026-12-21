@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:prismaura_core/prismaura_core.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../state/app_providers.dart';
 import '../state/sleep_timer_provider.dart';
@@ -1182,6 +1183,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ],
                     ),
                   ),
+                  if (Platform.isAndroid) const _AndroidUpdateButton(),
                 ],
               ),
             ),
@@ -1660,6 +1662,116 @@ class _AppVersionSubtitleState extends State<_AppVersionSubtitle> {
     return Text(
       _label,
       style: TextStyle(fontSize: 12, color: p.textMuted),
+    );
+  }
+}
+
+class _AndroidUpdateButton extends StatefulWidget {
+  const _AndroidUpdateButton();
+
+  @override
+  State<_AndroidUpdateButton> createState() => _AndroidUpdateButtonState();
+}
+
+class _AndroidUpdateButtonState extends State<_AndroidUpdateButton> {
+  bool _checking = false;
+
+  Future<void> _check() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final pkg = await PackageInfo.fromPlatform();
+      final info = await AppUpdateService().checkForUpdate(
+        currentVersion: pkg.version,
+        target: UpdatePlatformTarget.android,
+      );
+      if (!mounted) return;
+      if (!info.hasUpdate) {
+        showPrismNotice(context, '当前已是最新版本 (v${info.currentVersion})');
+        return;
+      }
+      final asset = info.asset;
+      final sizeLabel = asset != null && asset.sizeBytes > 0
+          ? ' (${(asset.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB)'
+          : '';
+      final confirmed = await showPrismDialog<bool>(
+        context: context,
+        title: '发现新版本 ${info.tagName}',
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '当前 v${info.currentVersion} → 最新 v${info.latestVersion}$sizeLabel',
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: PrismPalette.of(context).textPrimary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '将通过 gh-proxy.com 代理加速下载安装包',
+              style: TextStyle(
+                fontSize: 12,
+                color: PrismPalette.of(context).textMuted,
+              ),
+            ),
+            if (info.releaseNotes.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 160),
+                child: SingleChildScrollView(
+                  child: Text(
+                    info.releaseNotes,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.4,
+                      color: PrismPalette.of(context).textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          PrismButton(
+            label: '稍后',
+            compact: true,
+            onPressed: () => popPrism(context, false),
+          ),
+          PrismButton(
+            label: '立即下载',
+            primary: true,
+            compact: true,
+            onPressed: () => popPrism(context, true),
+          ),
+        ],
+      );
+      if (confirmed == true && mounted) {
+        final targetUrl = asset?.proxiedDownloadUrl ?? info.releasePageUrl;
+        final uri = Uri.tryParse(targetUrl);
+        if (uri != null) {
+          final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+          if (!ok && mounted) {
+            showPrismNotice(context, '无法打开下载链接');
+          }
+        }
+      }
+    } catch (e) {
+      if (mounted) showPrismNotice(context, '检查更新失败：$e');
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PrismButton(
+      label: _checking ? '检查中…' : '检查更新',
+      compact: true,
+      onPressed: _checking ? null : _check,
     );
   }
 }

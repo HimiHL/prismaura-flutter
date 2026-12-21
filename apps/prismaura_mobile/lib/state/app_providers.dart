@@ -845,14 +845,21 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   bool _playingFromDiskCache = false;
   Timer? _networkRecoveryTimer;
   Timer? _bufferingStallTimer;
+  Timer? _unexpectedPauseTimer;
+  Timer? _positionStallTimer;
   Timer? _interruptionVerifyTimer;
   Duration _bufferingStallStartPos = Duration.zero;
+  Duration _lastProgressPos = Duration.zero;
   bool _pendingNetworkRecovery = false;
+  bool _pendingAllowDiskCache = true;
   String? _networkRecoveryTrackKey;
   Duration _networkRecoveryPos = Duration.zero;
   int _networkRecoveryAttempts = 0;
   static const List<int> _networkBackoffSeconds = [3, 6, 12, 20];
   static const Duration _bufferingStallTimeout = Duration(seconds: 10);
+  static const Duration _unexpectedPauseConfirmDelay =
+      Duration(milliseconds: 1500);
+  static const Duration _positionStallTimeout = Duration(seconds: 8);
 
   PrismauraPlayerEngine get _player => _ref.read(playerEngineProvider);
   PluginManager get _manager => _ref.read(pluginManagerProvider);
@@ -907,6 +914,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       _wasPlaying = playing;
       if (playing) {
         _cancelBufferingStallWatchdog();
+        _cancelUnexpectedPauseWatchdog();
+      } else {
+        _cancelPositionStallWatchdog();
       }
       state = state.copyWith(
         isPlaying: playing,
@@ -918,6 +928,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
             state.position >= dur - const Duration(milliseconds: 1500);
         if (nearEnd) {
           _onTrackEnded();
+        } else if (!_playingFromDiskCache) {
+          // Mid-track unexpected pause (e.g. expired QQ vkey returning 403 or
+          // silent CDN drop where libmpv stops without emitting error/completed).
+          _armUnexpectedPauseWatchdog();
         }
       }
     }));
@@ -928,6 +942,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       state = state.copyWith(isBuffering: buffering);
       if (buffering) {
+        _cancelPositionStallWatchdog();
         _armBufferingStallWatchdog();
       } else {
         _cancelBufferingStallWatchdog();
@@ -959,6 +974,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       if (_bufferingStallTimer != null &&
           (pos - _bufferingStallStartPos).abs() >= const Duration(seconds: 1)) {
         _cancelBufferingStallWatchdog();
+      }
+      if ((pos - _lastProgressPos).abs() >= const Duration(milliseconds: 500)) {
+        _lastProgressPos = pos;
+        if (state.isPlaying && !state.isBuffering && !_playingFromDiskCache) {
+          _armPositionStallWatchdog();
+        }
       }
 
       // Throttle UI state updates to ~4Hz (250ms) to keep CPU flat & near-0%
@@ -1617,6 +1638,94 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _bufferingStallTimer = null;
   }
 
+  /// Arms a short confirmation timer when a remote stream unexpectedly flips
+  /// `playing: true -> false` mid-track (not near EOF and not user-paused).
+  /// Recovers expired signed URLs (e.g. QQ Music `vkey` 403) or silent CDN
+  /// disconnects automatically from the exact breakpoint.
+  void _armUnexpectedPauseWatchdog() {
+    if (_playingFromDiskCache ||
+        _userPaused ||
+        _switching ||
+        !_hasOpenedCurrentTrack) {
+      return;
+    }
+    _unexpectedPauseTimer?.cancel();
+    final expectedToken = _playToken;
+    final expectedKey = _queue.currentTrack?.key;
+    final resumePos = state.position;
+    if (expectedKey == null) return;
+    _unexpectedPauseTimer = Timer(_unexpectedPauseConfirmDelay, () {
+      _unexpectedPauseTimer = null;
+      if (_userPaused || _switching || _playingFromDiskCache) return;
+      if (_playToken != expectedToken) return;
+      if (_queue.currentTrack?.key != expectedKey) return;
+      if (state.isPlaying) return;
+      debugPrint(
+        '[PrismAura Playback] unexpected mid-track pause at ${resumePos.inSeconds}s -> forcing breakpoint recovery',
+      );
+      unawaited(_playCurrent(
+        forceRefresh: true,
+        resumePos: resumePos,
+        isNetworkRetry: true,
+      ));
+    });
+  }
+
+  void _cancelUnexpectedPauseWatchdog() {
+    _unexpectedPauseTimer?.cancel();
+    _unexpectedPauseTimer = null;
+  }
+
+  /// One-shot watchdog reset on every real position advance while playing a
+  /// remote stream: if `isPlaying == true` yet playback position stops moving
+  /// for [_positionStallTimeout] (silent network freeze without `buffering=true`),
+  /// force breakpoint recovery.
+  void _armPositionStallWatchdog() {
+    if (_playingFromDiskCache ||
+        _userPaused ||
+        _switching ||
+        !_hasOpenedCurrentTrack ||
+        !state.isPlaying ||
+        state.isBuffering) {
+      return;
+    }
+    _positionStallTimer?.cancel();
+    final expectedToken = _playToken;
+    final expectedKey = _queue.currentTrack?.key;
+    final startPos = _lastProgressPos;
+    if (expectedKey == null) return;
+    _positionStallTimer = Timer(_positionStallTimeout, () {
+      _positionStallTimer = null;
+      if (_userPaused ||
+          _switching ||
+          _playingFromDiskCache ||
+          !state.isPlaying) {
+        return;
+      }
+      if (_playToken != expectedToken ||
+          _queue.currentTrack?.key != expectedKey) {
+        return;
+      }
+      if ((state.position - startPos).abs() >= const Duration(seconds: 1)) {
+        return;
+      }
+      final resumePos = state.position;
+      debugPrint(
+        '[PrismAura Playback] position frozen for ${_positionStallTimeout.inSeconds}s at ${resumePos.inSeconds}s -> forcing breakpoint recovery',
+      );
+      unawaited(_playCurrent(
+        forceRefresh: true,
+        resumePos: resumePos,
+        isNetworkRetry: true,
+      ));
+    });
+  }
+
+  void _cancelPositionStallWatchdog() {
+    _positionStallTimer?.cancel();
+    _positionStallTimer = null;
+  }
+
   /// Clears any pending weak-network auto-recovery timer/state.
   void _clearNetworkRecovery({bool resetAttempts = true}) {
     _networkRecoveryTimer?.cancel();
@@ -1708,6 +1817,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       if (_userPaused) {
         _clearNetworkRecovery(resetAttempts: true);
         _cancelBufferingStallWatchdog();
+        _cancelUnexpectedPauseWatchdog();
+        _cancelPositionStallWatchdog();
       }
       state = state.copyWith(isPlaying: !_userPaused);
       return;
@@ -1720,6 +1831,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       if (_userPaused) {
         _clearNetworkRecovery(resetAttempts: true);
         _cancelBufferingStallWatchdog();
+        _cancelUnexpectedPauseWatchdog();
+        _cancelPositionStallWatchdog();
         _saveSnapshot();
       }
       await _player.playOrPause();
@@ -1735,6 +1848,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _interruptionVerifyTimer = null;
     _clearNetworkRecovery(resetAttempts: true);
     _cancelBufferingStallWatchdog();
+    _cancelUnexpectedPauseWatchdog();
+    _cancelPositionStallWatchdog();
     if (state.isPlaying) {
       state = state.copyWith(isPlaying: false);
       _saveSnapshot();
@@ -1869,6 +1984,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       await _playCurrent(
         forceRefresh: true,
         resumePos: state.position,
+        allowDiskCache: false,
       );
     }
   }
@@ -1878,6 +1994,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     Duration? resumePos,
     String? overrideQuality,
     bool isNetworkRetry = false,
+    bool allowDiskCache = true,
   }) {
     final track = _queue.currentTrack;
     if (track == null) return Future.value();
@@ -1888,9 +2005,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _interruptionVerifyTimer?.cancel();
     _interruptionVerifyTimer = null;
     _cancelBufferingStallWatchdog();
+    _cancelUnexpectedPauseWatchdog();
+    _cancelPositionStallWatchdog();
     _clearNetworkRecovery(resetAttempts: !isNetworkRetry);
     _playingFromDiskCache = false;
     _pendingForceRefresh = forceRefresh;
+    _pendingAllowDiskCache = allowDiskCache;
     _pendingResumePos = resumePos;
     _pendingOverrideQuality = overrideQuality;
     _userPaused = false;
@@ -1979,15 +2099,18 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           return;
         }
         final forceRefresh = _pendingForceRefresh;
+        final allowDiskCache = _pendingAllowDiskCache;
         final resumePos = _pendingResumePos;
         final overrideQuality = _pendingOverrideQuality;
         _pendingForceRefresh = false;
+        _pendingAllowDiskCache = true;
         _pendingResumePos = null;
         _pendingOverrideQuality = null;
         await _resolveCurrent(
           token,
           track,
           forceRefresh: forceRefresh,
+          allowDiskCache: allowDiskCache,
           resumePos: resumePos,
           overrideQuality: overrideQuality,
         );
@@ -2006,6 +2129,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     int token,
     MusicItem track, {
     required bool forceRefresh,
+    bool allowDiskCache = true,
     Duration? resumePos,
     String? overrideQuality,
   }) async {
@@ -2026,7 +2150,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     try {
       MediaSource? source;
       var fromDiskCache = false;
-      if (!forceRefresh) {
+      if (allowDiskCache) {
         final diskHit = await _diskCache.getCachedAudio(
           track.key,
           preferredQuality,
@@ -2041,14 +2165,17 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           debugPrint(
             '[PrismAura Playback] DISK CACHE HIT "${track.title}" (${diskHit.actualQuality})',
           );
-        } else if (instantHit != null && nowMs < instantHit.expiresAtMs) {
+        }
+      }
+      if (!fromDiskCache && !forceRefresh) {
+        if (instantHit != null && nowMs < instantHit.expiresAtMs) {
           source = instantHit.source;
           debugPrint('[PrismAura Playback] INSTANT PREFETCH HIT for "${track.title}"');
         } else if (_inflightPrefetch.containsKey(poolKey)) {
           debugPrint('[PrismAura Playback] joining in-flight prefetch for "${track.title}"');
           source = await _inflightPrefetch[poolKey];
         }
-      } else {
+      } else if (forceRefresh) {
         _prefetchPool.remove(poolKey);
       }
       if (token != _playToken) return;
@@ -2176,6 +2303,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         _wasPlaying = true;
         _radioConsecutiveSkips = 0;
         _clearNetworkRecovery(resetAttempts: true);
+        _lastProgressPos = _expectedStartPos;
         state = state.copyWith(isPlaying: true, isBuffering: false);
         if (!fromDiskCache && _diskCache.enabled) {
           _scheduleDiskCache(token, track, preferredQuality, source);
@@ -2589,6 +2717,8 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     _diskCacheTimer?.cancel();
     _networkRecoveryTimer?.cancel();
     _bufferingStallTimer?.cancel();
+    _unexpectedPauseTimer?.cancel();
+    _positionStallTimer?.cancel();
     _interruptionVerifyTimer?.cancel();
     _cachedDiskCache?.cancelActiveDownload();
     for (final s in _subs) {

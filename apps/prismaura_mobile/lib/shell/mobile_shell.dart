@@ -40,6 +40,8 @@ class MobileAudioInterruptionCoordinator {
     this.isOtherAudioPlaying = _neverOtherAudio,
     this.isMounted = _alwaysMounted,
     this.iosResumeDelay = const Duration(milliseconds: 150),
+    this.maxUnknownResumeWindow = const Duration(seconds: 10),
+    this.now = DateTime.now,
   });
 
   static bool _alwaysMounted() => true;
@@ -52,15 +54,30 @@ class MobileAudioInterruptionCoordinator {
   final Future<bool> Function() isOtherAudioPlaying;
   final bool Function() isMounted;
   final Duration iosResumeDelay;
+  final Duration maxUnknownResumeWindow;
+  final DateTime Function() now;
 
   bool _pausedByInterruption = false;
   bool _duckedByInterruption = false;
   bool _resuming = false;
   double? _volumeBeforeDuck;
+  DateTime? _interruptionBeganAt;
   Timer? _endedCheckTimer;
 
   bool get pausedByInterruption => _pausedByInterruption;
   bool get duckedByInterruption => _duckedByInterruption;
+
+  bool get _isWithinUnknownResumeWindow {
+    final beganAt = _interruptionBeganAt;
+    if (beganAt == null) return true;
+    return now().difference(beganAt) <= maxUnknownResumeWindow;
+  }
+
+  void _clearInterruptionState() {
+    _pausedByInterruption = false;
+    _interruptionBeganAt = null;
+    _cancelEndedCheck();
+  }
 
   void _cancelEndedCheck() {
     _endedCheckTimer?.cancel();
@@ -72,8 +89,7 @@ class MobileAudioInterruptionCoordinator {
   }
 
   void onPlaybackStarted() {
-    _pausedByInterruption = false;
-    _cancelEndedCheck();
+    _clearInterruptionState();
     unawaited(activateSession(reconfigure: false));
   }
 
@@ -111,8 +127,7 @@ class MobileAudioInterruptionCoordinator {
         );
         return false;
       }
-      _pausedByInterruption = false;
-      _cancelEndedCheck();
+      _clearInterruptionState();
       if (isIOS && iosResumeDelay > Duration.zero) {
         await Future<void>.delayed(iosResumeDelay);
         if (!isMounted()) return false;
@@ -145,6 +160,7 @@ class MobileAudioInterruptionCoordinator {
         case AudioInterruptionType.pause:
           if (isActivePlayback) {
             _pausedByInterruption = true;
+            _interruptionBeganAt = now();
             unawaited(readNotifier().pause());
           }
         case AudioInterruptionType.unknown:
@@ -153,6 +169,7 @@ class MobileAudioInterruptionCoordinator {
             // (it only sends `shouldResume` on `.ended`). On Android, `unknown`
             // corresponds to permanent AUDIOFOCUS_LOSS.
             _pausedByInterruption = isIOS;
+            _interruptionBeganAt = isIOS ? now() : null;
             unawaited(readNotifier().pause());
           }
       }
@@ -163,19 +180,30 @@ class MobileAudioInterruptionCoordinator {
         case AudioInterruptionType.pause:
           restoreDuckVolume();
           _cancelEndedCheck();
+          // System explicitly signaled shouldResume == true (e.g. phone call
+          // or Siri ended): resume regardless of duration.
           unawaited(resumeAfterInterruption());
         case AudioInterruptionType.unknown:
           restoreDuckVolume();
           if (isIOS && _pausedByInterruption) {
-            // Event-driven recovery: many iOS apps (e.g. remote desktop, games,
-            // splash ads) deactivate AVAudioSession without passing
-            // `.notifyOthersOnDeactivation`, so iOS still wakes us with `.ended`
-            // but `shouldResume == false` (`unknown`). Verify no other audio is
-            // playing and reclaim playback.
+            if (!_isWithinUnknownResumeWindow) {
+              debugPrint(
+                '[PrismAura AudioSession] unknown interruption exceeded ${maxUnknownResumeWindow.inSeconds}s (e.g. Douyin/video app) -> staying paused',
+              );
+              _clearInterruptionState();
+              return;
+            }
+            // Brief third-party interruption (<= 10s, e.g. UU Remote launch /
+            // splash ad) without `.notifyOthersOnDeactivation`: verify no other
+            // audio is playing and reclaim playback.
             _cancelEndedCheck();
             _endedCheckTimer = Timer(const Duration(milliseconds: 250), () {
               _endedCheckTimer = null;
               if (!isMounted() || !_pausedByInterruption) return;
+              if (!_isWithinUnknownResumeWindow) {
+                _clearInterruptionState();
+                return;
+              }
               unawaited(resumeAfterInterruption(requireQuiet: true));
             });
           }
@@ -185,8 +213,7 @@ class MobileAudioInterruptionCoordinator {
 
   void handleBecomingNoisy() {
     if (!isMounted()) return;
-    _pausedByInterruption = false;
-    _cancelEndedCheck();
+    _clearInterruptionState();
     final pb = readState();
     if (pb.isPlaying || pb.isBuffering) {
       unawaited(readNotifier().pause());
@@ -199,8 +226,7 @@ class MobileAudioInterruptionCoordinator {
     final ok = await activateSession(reconfigure: true);
     if (!isMounted() || !ok) return;
     if (shouldResume) {
-      _pausedByInterruption = false;
-      _cancelEndedCheck();
+      _clearInterruptionState();
       if (isIOS && iosResumeDelay > Duration.zero) {
         await Future<void>.delayed(iosResumeDelay);
         if (!isMounted()) return;
@@ -213,6 +239,13 @@ class MobileAudioInterruptionCoordinator {
     if (!isMounted()) return;
     restoreDuckVolume();
     if (_pausedByInterruption) {
+      if (isIOS && !_isWithinUnknownResumeWindow) {
+        debugPrint(
+          '[PrismAura AudioSession] app resumed after long interruption (> ${maxUnknownResumeWindow.inSeconds}s) -> staying paused',
+        );
+        _clearInterruptionState();
+        return;
+      }
       unawaited(resumeAfterInterruption());
     } else if (readState().isPlaying) {
       unawaited(activateSession(reconfigure: isIOS));

@@ -1244,5 +1244,123 @@ void main() {
         expect(container.read(playbackProvider).isPlaying, isTrue);
       },
     );
+
+    testWidgets(
+      'unexpected mid-track pause (e.g. QQ vkey expiry) auto-recovers from breakpoint after 1.5s',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('qq1', 'QQ Lossless Track')]);
+        await tester.pump();
+        player.durationCtrl.add(const Duration(seconds: 240));
+        await notifier.seek(const Duration(seconds: 80));
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(player.openedSources.length, 1);
+
+        // Simulate silent CDN / vkey-expiry drop: playing flips false mid-track
+        // with NO error and NO completed event.
+        player.playingCtrl.add(false);
+        await tester.pump(const Duration(milliseconds: 1600));
+
+        // Watchdog must automatically re-open with fresh signature at 80s.
+        expect(player.openedSources.length, 2);
+        expect(player.openedSources.last.startPosition, const Duration(seconds: 80));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+      },
+    );
+
+    testWidgets(
+      'iOS interruption window: brief unknown (<=10s) resumes, long Douyin (>10s) stays paused, phone call (pause) resumes',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('ios1', 'iOS Track')]);
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        var fakeNow = DateTime(2026, 12, 21, 12, 0, 0);
+        final coord = MobileAudioInterruptionCoordinator(
+          isIOS: true,
+          readState: () => container.read(playbackProvider),
+          readNotifier: () => container.read(playbackProvider.notifier),
+          activateSession: ({required bool reconfigure}) async => true,
+          isOtherAudioPlaying: () async => false,
+          iosResumeDelay: Duration.zero,
+          now: () => fakeNow,
+        );
+        addTearDown(coord.dispose);
+
+        // 1. Brief 2s unknown interruption (UU Remote launch) -> auto-resumes!
+        coord.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        fakeNow = fakeNow.add(const Duration(seconds: 2));
+        coord.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.unknown),
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        // 2. Long 30s unknown interruption (Douyin) -> stays PAUSED on exit!
+        coord.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        fakeNow = fakeNow.add(const Duration(seconds: 30));
+        coord.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.unknown),
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+        expect(coord.pausedByInterruption, isFalse);
+
+        // Even returning to PrismAura foreground afterward must stay paused.
+        coord.handleAppResumed();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        // 3. Long 5-min phone call where iOS sends shouldResume (type: pause) -> resumes!
+        await notifier.togglePlayPause();
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+
+        coord.handleInterruption(
+          AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+        );
+        await tester.pump();
+        expect(container.read(playbackProvider).isPlaying, isFalse);
+
+        fakeNow = fakeNow.add(const Duration(minutes: 5));
+        coord.handleInterruption(
+          AudioInterruptionEvent(false, AudioInterruptionType.pause),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+      },
+    );
   });
 }

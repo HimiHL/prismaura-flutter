@@ -30,11 +30,20 @@ class LocalAudioStreamProxy {
   LocalAudioStreamProxy({
     Dio? dio,
     AudioHeadCache? headCache,
-  })  : _dio = dio ?? Dio(),
+    this.onUpstreamError,
+  })  : _dio = dio ??
+            Dio(BaseOptions(
+              connectTimeout: const Duration(seconds: 10),
+              receiveTimeout: const Duration(seconds: 20),
+              followRedirects: true,
+              maxRedirects: 5,
+            )),
         headCache = headCache ?? AudioHeadCache(dio: dio);
 
   final Dio _dio;
   final AudioHeadCache headCache;
+  void Function(String targetUrl, int statusCode, String message)?
+      onUpstreamError;
   final Map<String, _ProxyRegistration> _sessions = {};
   final Random _random = Random.secure();
   HttpServer? _server;
@@ -169,7 +178,18 @@ class LocalAudioStreamProxy {
         final resp = await tailFuture;
         final body = resp?.data;
         final status = resp?.statusCode ?? 0;
-        if (body == null || status < 200 || status >= 300) return;
+        if (body == null || status < 200 || status >= 300) {
+          if (!tailCancel.isCancelled) {
+            onUpstreamError?.call(
+              reg.targetUrl,
+              status,
+              status == 0
+                  ? 'Upstream tail connection failed'
+                  : 'Upstream tail HTTP $status',
+            );
+          }
+          return;
+        }
 
         // If upstream ignored Range and returned 200 OK from byte 0, skip
         // the already-yielded `headLen` bytes instead of duplicating them!
@@ -193,6 +213,10 @@ class LocalAudioStreamProxy {
             yield buf;
           }
           cursor += slice.length;
+        }
+      } catch (e) {
+        if (!tailCancel.isCancelled) {
+          onUpstreamError?.call(reg.targetUrl, 0, 'Upstream tail stream error: $e');
         }
       } finally {
         if (!tailCancel.isCancelled) {
@@ -240,6 +264,16 @@ class LocalAudioStreamProxy {
       );
 
       final statusCode = response.statusCode ?? 502;
+      if (statusCode == 401 ||
+          statusCode == 403 ||
+          statusCode == 410 ||
+          statusCode >= 500) {
+        onUpstreamError?.call(
+          reg.targetUrl,
+          statusCode,
+          'Upstream HTTP $statusCode',
+        );
+      }
       final body = response.data;
       if (body == null) return shelf.Response(statusCode);
 
@@ -339,7 +373,8 @@ class LocalAudioStreamProxy {
               totalLength: totalLength,
             ));
           }
-        } catch (_) {
+        } catch (e) {
+          onUpstreamError?.call(reg.targetUrl, 0, 'Upstream stream error: $e');
           rethrow;
         }
       }
@@ -350,6 +385,7 @@ class LocalAudioStreamProxy {
         headers: respHeaders,
       );
     } catch (e) {
+      onUpstreamError?.call(reg.targetUrl, 502, 'Proxy error: $e');
       return shelf.Response.internalServerError(body: 'Proxy error: $e');
     }
   }
