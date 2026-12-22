@@ -62,13 +62,7 @@ void DrawOutlinedCenteredText(Gdiplus::Graphics& g, const std::wstring& text,
 
 }  // namespace
 
-DesktopLyricsWindow::DesktopLyricsWindow() {
-  Gdiplus::GdiplusStartupInput input;
-  if (Gdiplus::GdiplusStartup(&gdiplus_token_, &input, nullptr) ==
-      Gdiplus::Ok) {
-    gdiplus_started_ = true;
-  }
-}
+DesktopLyricsWindow::DesktopLyricsWindow() = default;
 
 DesktopLyricsWindow::~DesktopLyricsWindow() {
   Destroy();
@@ -80,7 +74,15 @@ DesktopLyricsWindow::~DesktopLyricsWindow() {
 
 bool DesktopLyricsWindow::EnsureCreated() {
   if (hwnd_ != nullptr) return true;
-  if (!gdiplus_started_) return false;
+  if (!gdiplus_started_) {
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&gdiplus_token_, &input, nullptr) ==
+        Gdiplus::Ok) {
+      gdiplus_started_ = true;
+    } else {
+      return false;
+    }
+  }
 
   HINSTANCE instance = GetModuleHandle(nullptr);
   WNDCLASSEXW wc = {};

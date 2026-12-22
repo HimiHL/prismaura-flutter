@@ -1,7 +1,7 @@
 name: prismaura_desktop
 description: PrismAura Desktop (Windows / macOS) music player powered by modular PrismAura packages.
 publish_to: none
-version: 0.1.5+6
+version: 0.1.6+7
 
 resolution: workspace
 

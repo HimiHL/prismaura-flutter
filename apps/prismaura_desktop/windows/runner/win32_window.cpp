@@ -150,7 +150,13 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  if (window_handle_ == nullptr) return false;
+  if (IsIconic(window_handle_)) {
+    ShowWindow(window_handle_, SW_RESTORE);
+  }
+  const BOOL shown = ShowWindow(window_handle_, SW_SHOWNORMAL);
+  SetForegroundWindow(window_handle_);
+  return shown != FALSE;
 }
 
 // static

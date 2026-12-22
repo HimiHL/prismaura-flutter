@@ -805,6 +805,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   final Ref _ref;
   final QueueController _queue = QueueController();
   final AuroraRadioEngine _radioEngine = AuroraRadioEngine();
+  final DynamicBufferController _bufferCtrl = DynamicBufferController(
+    isDesktop: Platform.isWindows || Platform.isMacOS || Platform.isLinux,
+  );
+  int _prefetchGateEpoch = 0;
+  bool _lastCanPrefetchNext = false;
+  bool? _lastPausedReadAhead;
+  int _lastBufferLogMs = 0;
+  BufferStateMode? _lastLoggedMode;
+  NetworkQualityTier? _lastLoggedTier;
   final List<StreamSubscription<dynamic>> _subs = [];
   bool _fetchingRadar = false;
   bool _fetchingRadio = false;
@@ -830,6 +839,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   int _lastRepeatSeekMs = 0;
   int _trackOpenedAtMs = 0;
   int _lastPreEofRefreshToken = -1;
+  int _lastProactiveRefreshToken = -1;
+  int _lastProactiveRefreshMs = 0;
+  bool _proactiveRefreshInFlight = false;
+  String? _lastLyricTrackKey;
   Duration _expectedStartPos = Duration.zero;
   int _suppressBufferUntilMs = 0;
   // Ephemeral in-memory prefetch pool (max 6 adjacent tracks, 3 min TTL, never persisted).
@@ -922,6 +935,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         isPlaying: playing,
         isBuffering: playing ? false : state.isBuffering,
       );
+      final curTrack = _queue.currentTrack;
+      if (curTrack != null) {
+        _applyBufferDecision(_bufferCtrl.onProgress(
+          trackKey: curTrack.key,
+          isPlaying: playing,
+        ));
+      }
       if (stoppedNaturally && state.position.inSeconds >= 3) {
         final dur = state.duration;
         final nearEnd = dur > Duration.zero &&
@@ -942,11 +962,25 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       state = state.copyWith(isBuffering: buffering);
       if (buffering) {
+        final curTrack = _queue.currentTrack;
+        if (curTrack != null && !_playingFromDiskCache && _hasOpenedCurrentTrack) {
+          _applyBufferDecision(_bufferCtrl.onStall(curTrack.key));
+        }
         _cancelPositionStallWatchdog();
         _armBufferingStallWatchdog();
       } else {
         _cancelBufferingStallWatchdog();
       }
+    }));
+    _subs.add(_player.networkSampleStream.listen((sample) {
+      if (_switching || _playingFromDiskCache) return;
+      _applyBufferDecision(_bufferCtrl.onNetworkSample(
+        trackKey: sample.trackKey,
+        bytesPerSec: sample.bytesPerSec,
+        bytesDelta: sample.bytesDelta,
+        ttfbMs: sample.ttfbMs,
+        totalTrackBytes: sample.totalTrackBytes,
+      ));
     }));
     _subs.add(_player.positionStream.listen((pos) {
       if (_switching) return;
@@ -990,6 +1024,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
           (pos - state.position).abs() >= const Duration(seconds: 1)) {
         _lastPositionUiMs = now;
         state = state.copyWith(position: pos);
+        final curTrack = _queue.currentTrack;
+        if (curTrack != null && !_playingFromDiskCache) {
+          _applyBufferDecision(_bufferCtrl.onProgress(
+            trackKey: curTrack.key,
+            position: pos,
+          ));
+        }
       }
     }));
     _subs.add(_player.bufferStream.listen((buf) {
@@ -1001,6 +1042,13 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       }
       _lastBufferUiMs = now;
       state = state.copyWith(buffered: buf);
+      final curTrack = _queue.currentTrack;
+      if (curTrack != null && !_playingFromDiskCache) {
+        _applyBufferDecision(_bufferCtrl.onProgress(
+          trackKey: curTrack.key,
+          buffered: buf,
+        ));
+      }
     }));
     _subs.add(_player.durationStream.listen((dur) {
       if (_switching) return;
@@ -1026,6 +1074,31 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         return;
       }
       debugPrint('[PrismAura Playback] player error: $msg');
+      // If a proxy upstream socket dropped/timed out while libmpv still has
+      // plenty of audio buffered in RAM and is actively playing, do NOT interrupt
+      // playback immediately; watchdogs will seamlessly recover if it ever stalls.
+      // When the error is a signature expiry (401/403/410), silently re-sign in
+      // the background right away and hot-swap the active proxy session!
+      if (msg.startsWith('Proxy upstream error') &&
+          state.isPlaying &&
+          !state.isBuffering &&
+          state.buffered > state.position + const Duration(seconds: 5)) {
+        debugPrint(
+          '[PrismAura Playback] ignoring premature proxy error while RAM buffer is healthy (${state.buffered.inSeconds}s vs ${state.position.inSeconds}s)',
+        );
+        final isAuthExpiry = msg.contains('(401)') ||
+            msg.contains('(403)') ||
+            msg.contains('(410)');
+        final activeTrack = _queue.currentTrack;
+        if (isAuthExpiry && activeTrack != null) {
+          unawaited(_proactivelyRefreshCurrentUrl(
+            _playToken,
+            activeTrack,
+            state.activeQuality ?? _ref.read(settingsProvider).preferredQuality,
+          ));
+        }
+        return;
+      }
       final cur = _queue.currentTrack;
       // Auto-heal expired cached signed URLs at most ONCE per track (never infinite loop!).
       if (cur != null) {
@@ -1854,6 +1927,7 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       state = state.copyWith(isPlaying: false);
       _saveSnapshot();
     }
+    _applyBufferDecision(_bufferCtrl.onPauseChanged(true));
     if (_switching) {
       // Mid-resolve: _resolveCurrent will open with autoPlay: false.
       return;
@@ -1915,6 +1989,10 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
   }
 
   Future<void> seek(Duration pos) async {
+    final cur = _queue.currentTrack;
+    if (cur != null && !_playingFromDiskCache) {
+      _applyBufferDecision(_bufferCtrl.onSeek(cur.key, pos));
+    }
     await _player.seek(pos);
     state = state.copyWith(position: pos);
   }
@@ -1999,6 +2077,9 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     final track = _queue.currentTrack;
     if (track == null) return Future.value();
     final token = ++_playToken;
+    _prefetchGateEpoch++;
+    _lastCanPrefetchNext = false;
+    _player.cancelActiveProxySession();
     _diskCacheTimer?.cancel();
     _diskCacheTimer = null;
     _diskCache.cancelActiveDownload();
@@ -2046,6 +2127,16 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     if (!isInstantRamHit) {
       unawaited(_player.pause());
     }
+    final preserveLyrics = track.key == _lastLyricTrackKey &&
+        (forceRefresh || isNetworkRetry || (resumePos != null && resumePos > Duration.zero));
+    if (!preserveLyrics) {
+      _lastLyricTrackKey = track.key;
+    }
+    _bufferCtrl.onTrackChanged(
+      trackKey: track.key,
+      duration: track.duration,
+      paused: false,
+    );
     state = state.copyWith(
       queue: _queue.tracks,
       currentIndex: _queue.currentIndex,
@@ -2053,12 +2144,14 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
       position: resumePos ?? Duration.zero,
       // Skip spinner & buffer-bar reset when both URL & first ~10s audio head are already in RAM!
       buffered: isInstantRamHit ? state.buffered : Duration.zero,
-      duration: track.duration ?? Duration.zero,
+      duration: preserveLyrics && state.duration > Duration.zero
+          ? state.duration
+          : (track.duration ?? Duration.zero),
       isBuffering: !isInstantRamHit,
       clearError: true,
-      lyrics: const [],
-      lyricsLoading: true,
-      lyricOffsetMs: 0,
+      lyrics: preserveLyrics ? state.lyrics : const [],
+      lyricsLoading: preserveLyrics ? state.lyricsLoading : true,
+      lyricOffsetMs: preserveLyrics ? state.lyricOffsetMs : 0,
       isPersonalRadar: _queue.isPersonalRadar,
       isAuroraRadio: _queue.isAuroraRadio,
     );
@@ -2289,6 +2382,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         source,
         startPosition: resumePos,
         autoPlay: !_userPaused,
+        trackKey: track.key,
+        preferredQuality: preferredQuality,
+        diskCache: fromDiskCache ? null : _diskCache,
+        onRefreshSource: fromDiskCache
+            ? null
+            : (_) => _refreshSourceForProxy(token, track, preferredQuality),
       );
       if (token != _playToken) return;
       _hasOpenedCurrentTrack = true;
@@ -2310,9 +2409,15 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
         }
       }
 
-      // Prioritize prefetching next 3 + prev 2 BEFORE lyrics on the background Isolate!
-      unawaited(_prefetchAdjacentTracks(token, preferredQuality));
-      unawaited(_loadLyrics(primaryPlugin, track, token));
+      // Adjacent prefetching `[+1, -1, +2, -2, +3]` is strictly gated by
+      // `_applyBufferDecision()` so it never competes with the active track
+      // while buffering or on weak networks.
+      if (track.key != _lastLyricTrackKey ||
+          state.lyrics.isEmpty ||
+          state.lyricsLoading) {
+        _lastLyricTrackKey = track.key;
+        unawaited(_loadLyrics(primaryPlugin, track, token));
+      }
     } catch (e) {
       if (token != _playToken) return;
       debugPrint('[PrismAura Playback] play failed: $e');
@@ -2506,6 +2611,64 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     state = state.copyWith(prefetchedTrackKeys: Set.unmodifiable(keys));
   }
 
+  /// Silently re-signs the currently playing track in the background when the
+  /// proxy reports HTTP 401/403/410 while RAM buffer is still healthy.
+  /// Hot-swaps the active proxy session and updates `_prefetchPool` so the next
+  /// upstream request succeeds with zero stutter or lyrics flicker.
+  Future<void> _proactivelyRefreshCurrentUrl(
+    int token,
+    MusicItem track,
+    String quality,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_proactiveRefreshInFlight) return;
+    if (_lastProactiveRefreshToken == token &&
+        now - _lastProactiveRefreshMs < 20000) {
+      return;
+    }
+    _proactiveRefreshInFlight = true;
+    _lastProactiveRefreshToken = token;
+    _lastProactiveRefreshMs = now;
+    try {
+      final plugin = _ref.read(pluginsProvider).byId(track.pluginId);
+      MediaSource? fresh;
+      if (plugin != null && plugin.enabled) {
+        debugPrint(
+          '[PrismAura Playback] proactive background re-sign for "${track.title}" (quality=$quality)',
+        );
+        fresh = await _manager.getMediaSource(
+          plugin,
+          track,
+          preferredQuality: quality,
+          forceRefresh: true,
+          background: true,
+          isCancelled: () => token != _playToken,
+        );
+      }
+      if (token != _playToken) return;
+      fresh ??= await _tryLxSourceResolution(
+        token,
+        track,
+        quality,
+        forceRefresh: true,
+      );
+      if (token != _playToken || fresh == null || fresh.url.isEmpty) return;
+
+      final poolKey = '${track.key}|$quality';
+      _putPrefetchPool(poolKey, fresh);
+      final swapped = _player.updateActiveProxySource(fresh);
+      debugPrint(
+        '[PrismAura Playback] proactive re-sign succeeded for "${track.title}" (proxySwapped=$swapped)',
+      );
+    } catch (e) {
+      debugPrint(
+        '[PrismAura Playback] proactive re-sign failed for "${track.title}": $e',
+      );
+    } finally {
+      _proactiveRefreshInFlight = false;
+    }
+  }
+
   /// Refreshes ONLY the immediate +1 next track ~15s before EOF if its cached
   /// URL is missing or expiring soon, guaranteeing instant zero-retry auto-next.
   Future<void> _refreshImmediateNextIfStale(int token) async {
@@ -2567,8 +2730,12 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }
 
     final plugins = _ref.read(pluginsProvider);
+    final gateEpoch = _prefetchGateEpoch;
     for (final idx in indices) {
       if (token != _playToken) return; // User switched track; stop starting new resolves
+      if (gateEpoch != _prefetchGateEpoch && !_switching && _hasOpenedCurrentTrack) {
+        return; // Current track buffer dropped or paused -> yield bandwidth immediately!
+      }
       final neighbor = tracks[idx];
       final poolKey = '${neighbor.key}|$preferredQuality';
       final existing = _prefetchPool[poolKey];
@@ -2684,6 +2851,51 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     }
   }
 
+  /// Supplies a freshly signed [MediaSource] directly to [LocalAudioStreamProxy]
+  /// when an upstream CDN returns 401/403/410 or drops mid-stream, enabling
+  /// seamless `Range: bytes=<cursor>-` continuation with zero playback stutter.
+  Future<MediaSource?> _refreshSourceForProxy(
+    int token,
+    MusicItem track,
+    String quality,
+  ) async {
+    if (token != _playToken) return null;
+    try {
+      final plugin = _ref.read(pluginsProvider).byId(track.pluginId);
+      MediaSource? fresh;
+      if (plugin != null && plugin.enabled) {
+        debugPrint(
+          '[PrismAura Playback] proxy auto re-sign for "${track.title}" (quality=$quality)',
+        );
+        fresh = await _manager.getMediaSource(
+          plugin,
+          track,
+          preferredQuality: quality,
+          forceRefresh: true,
+          background: true,
+          isCancelled: () => token != _playToken,
+        );
+      }
+      if (token != _playToken) return null;
+      fresh ??= await _tryLxSourceResolution(
+        token,
+        track,
+        quality,
+        forceRefresh: true,
+      );
+      if (token != _playToken || fresh == null || fresh.url.isEmpty) {
+        return null;
+      }
+      _putPrefetchPool('${track.key}|$quality', fresh);
+      return fresh;
+    } catch (e) {
+      debugPrint(
+        '[PrismAura Playback] proxy auto re-sign failed for "${track.title}": $e',
+      );
+      return null;
+    }
+  }
+
   void _scheduleDiskCache(
     int token,
     MusicItem track,
@@ -2691,25 +2903,64 @@ class PlaybackNotifier extends StateNotifier<PlaybackState> {
     MediaSource source,
   ) {
     _diskCacheTimer?.cancel();
-    // Wait 5s of stable playback before writing to disk so rapid skips do 0 IO.
-    _diskCacheTimer = Timer(const Duration(seconds: 5), () {
-      if (token != _playToken || _userPaused || !state.isPlaying) return;
-      unawaited(
-        _diskCache
-            .cacheTrack(
-              trackKey: track.key,
-              preferredQuality: preferredQuality,
-              source: source,
-            )
-            .then((hit) {
-          if (hit != null) {
-            debugPrint(
-              '[PrismAura DiskCache] cached "${track.title}" (${hit.actualQuality})',
-            );
-          }
-        }),
+    // Dynamic sliding-window buffer: immediately push initial policy decision
+    // instead of blindly expanding to a static size after 5s.
+    final initial = _bufferCtrl.onProgress(
+      trackKey: track.key,
+      position: state.position,
+      buffered: state.buffered,
+      duration: state.duration,
+      isPlaying: state.isPlaying,
+    );
+    _applyBufferDecision(initial);
+  }
+
+  /// Applies the latest [BufferDecision] from [DynamicBufferController]:
+  /// - Dynamically updates `libmpv`'s sliding window (`readAheadSecs` / `maxBytes`).
+  /// - Pauses read-ahead traffic (`readAheadSecs: 0`) when user pauses or offline
+  ///   while keeping all existing buffered audio intact.
+  /// - Strictly gates the adjacent `[+1, -1, +2, -2, +3]` prefetch pool:
+  ///   only runs when current track buffer >= target, network is `good`, and no
+  ///   emergency refill is active; cancels immediately if health drops.
+  void _applyBufferDecision(BufferDecision decision) {
+    if (_switching || _playingFromDiskCache || !_hasOpenedCurrentTrack) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final pauseChanged = _lastPausedReadAhead != decision.shouldPauseReadAhead;
+    if (pauseChanged ||
+        decision.mode != _lastLoggedMode ||
+        decision.tier != _lastLoggedTier ||
+        nowMs - _lastBufferLogMs >= 5000) {
+      final reason = pauseChanged
+          ? (decision.shouldPauseReadAhead
+              ? (decision.mode == BufferStateMode.paused
+                  ? 'pause_user'
+                  : (decision.mode == BufferStateMode.offline
+                      ? 'pause_offline'
+                      : 'stop_high_water'))
+              : (decision.mode == BufferStateMode.emergency
+                  ? 'resume_low_water_or_seek'
+                  : 'resume_fill'))
+          : 'periodic';
+      _lastPausedReadAhead = decision.shouldPauseReadAhead;
+      _lastLoggedMode = decision.mode;
+      _lastLoggedTier = decision.tier;
+      _lastBufferLogMs = nowMs;
+      debugPrint(
+        '[PrismAura Buffer] ${_bufferCtrl.snapshot()} target=${decision.readAheadSecs}s pauseRead=${decision.shouldPauseReadAhead} reason=$reason maxMB=${(decision.maxBytes / (1024 * 1024)).toStringAsFixed(1)}',
       );
-    });
+    }
+    unawaited(_player.applyBufferWindow(
+      readAheadSecs: decision.readAheadSecs,
+      maxBytes: decision.maxBytes,
+    ));
+    if (decision.canPrefetchNext && !_lastCanPrefetchNext) {
+      _lastCanPrefetchNext = true;
+      final preferredQuality = _ref.read(settingsProvider).preferredQuality;
+      unawaited(_prefetchAdjacentTracks(_playToken, preferredQuality));
+    } else if (!decision.canPrefetchNext && _lastCanPrefetchNext) {
+      _lastCanPrefetchNext = false;
+      _prefetchGateEpoch++;
+    }
   }
 
   @override

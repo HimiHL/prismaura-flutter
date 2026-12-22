@@ -44,6 +44,7 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
   final completedCtrl = StreamController<bool>.broadcast();
   final errorCtrl = StreamController<String>.broadcast();
   final volumeCtrl = StreamController<double>.broadcast();
+  final networkSampleCtrl = StreamController<NetworkSampleEvent>.broadcast();
 
   final List<({MediaSource source, Duration? startPosition, bool autoPlay})>
       openedSources = [];
@@ -74,6 +75,9 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
   Stream<String> get errorStream => errorCtrl.stream;
   @override
   Stream<double> get volumeStream => volumeCtrl.stream;
+  @override
+  Stream<NetworkSampleEvent> get networkSampleStream =>
+      networkSampleCtrl.stream;
 
   @override
   bool get isPlaying => _playing;
@@ -95,6 +99,10 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
     MediaSource source, {
     Duration? startPosition,
     bool autoPlay = true,
+    String? trackKey,
+    String? preferredQuality,
+    ProxySourceRefresher? onRefreshSource,
+    AudioDiskCache? diskCache,
   }) async {
     if (failNextPlay) {
       failNextPlay = false;
@@ -109,6 +117,18 @@ class _FakePlayerEngine extends PrismauraPlayerEngine {
     _playing = autoPlay;
     playingCtrl.add(_playing);
   }
+
+  @override
+  Future<void> expandReadAheadBuffer() async {}
+
+  @override
+  Future<void> applyBufferWindow({
+    required int readAheadSecs,
+    required int maxBytes,
+  }) async {}
+
+  @override
+  void cancelActiveProxySession() {}
 
   @override
   Future<void> play() async {
@@ -1360,6 +1380,56 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 600));
         expect(container.read(playbackProvider).isPlaying, isTrue);
+      },
+    );
+
+    testWidgets(
+      'same-track recovery at 48s preserves lyrics & offset, and premature proxy error is ignored while buffer is healthy',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            storageProvider.overrideWithValue(storage),
+            jsEngineProvider.overrideWithValue(js),
+            playerEngineProvider.overrideWithValue(player),
+            audioDiskCacheProvider.overrideWithValue(_NoopDiskCache()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(playbackProvider.notifier);
+        await notifier.playQueue([_track('89757', '编号89757')]);
+        await tester.pump();
+        player.durationCtrl.add(const Duration(seconds: 240));
+        await notifier.seek(const Duration(seconds: 48));
+        player.bufferCtrl.add(const Duration(seconds: 90));
+        await tester.pump();
+        notifier.adjustLyricOffset(500);
+        // Wait for fake lyrics load if any, then ensure state has loaded lyrics flag settled.
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(player.openedSources.length, 1);
+
+        // Premature proxy error while RAM buffer covers 42s ahead -> MUST NOT interrupt playback!
+        player.errorCtrl.add('Proxy upstream error (0): receiveTimeout');
+        await tester.pump();
+        expect(player.openedSources.length, 1);
+        expect(container.read(playbackProvider).isPlaying, isTrue);
+        expect(container.read(playbackProvider).errorMessage, isNull);
+
+        // Now simulate actual mid-track pause at 48s -> recovers cleanly AND keeps lyricOffsetMs & never flashes lyricsLoading=true!
+        final seenLoadingDuringRecovery = <bool>[];
+        final sub = container.listen<bool>(
+          playbackProvider.select((s) => s.lyricsLoading),
+          (_, next) => seenLoadingDuringRecovery.add(next),
+        );
+        addTearDown(sub.close);
+
+        player.playingCtrl.add(false);
+        await tester.pump(const Duration(milliseconds: 1600));
+
+        expect(player.openedSources.length, 2);
+        expect(player.openedSources.last.startPosition, const Duration(seconds: 48));
+        expect(container.read(playbackProvider).lyricOffsetMs, 500);
+        expect(seenLoadingDuringRecovery, isNot(contains(true)));
       },
     );
   });

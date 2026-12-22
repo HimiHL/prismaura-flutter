@@ -228,6 +228,145 @@ class AudioDiskCache {
     }
   }
 
+  /// Commits a plaintext audio byte file already streamed by [LocalAudioStreamProxy]
+  /// into the LRU disk cache (zero duplicate network download).
+  /// Returns `null` if disabled, already cached, or invalid.
+  Future<CachedAudioHit?> commitStreamedBytes({
+    required String trackKey,
+    required String preferredQuality,
+    required String actualQuality,
+    required String contentType,
+    required String sourceUrl,
+    required List<int> bytes,
+  }) async {
+    if (!enabled) return null;
+    if (bytes.length < minValidAudioBytes ||
+        bytes.length > maxSingleFileBytes ||
+        bytes.length > _maxBytes) {
+      return null;
+    }
+    await ensureInitialized();
+    final dir = _dir;
+    if (dir == null) return null;
+    final key = buildKey(trackKey, preferredQuality);
+    final existing = _entries[key];
+    if (existing != null && await File(existing.path).exists()) {
+      return CachedAudioHit(
+        path: existing.path,
+        actualQuality: existing.actualQuality,
+      );
+    }
+    final cleanQuality = _sanitizeToken(
+      actualQuality,
+      fallback: _sanitizeToken(preferredQuality),
+    );
+    final ext = _inferExtension(contentType, sourceUrl);
+    final finalPath =
+        '${dir.path}${Platform.pathSeparator}${key}__$cleanQuality.$ext';
+    final partPath = '${dir.path}${Platform.pathSeparator}$key.stream.part';
+    final partFile = File(partPath);
+    try {
+      await partFile.writeAsBytes(bytes, flush: true);
+      final prev = _entries.remove(key);
+      if (prev != null) {
+        _totalBytes = (_totalBytes - prev.sizeBytes).clamp(0, 1 << 62);
+        await _safeDelete(File(prev.path));
+      }
+      final targetFile = File(finalPath);
+      if (await targetFile.exists()) {
+        await _safeDelete(targetFile);
+      }
+      await partFile.rename(finalPath);
+      _entries[key] = _DiskCacheEntry(
+        key: key,
+        path: finalPath,
+        actualQuality: cleanQuality,
+        sizeBytes: bytes.length,
+        modifiedMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      _totalBytes += bytes.length;
+      await _evictIfNeeded();
+      return CachedAudioHit(path: finalPath, actualQuality: cleanQuality);
+    } catch (_) {
+      await _safeDelete(partFile);
+      return null;
+    }
+  }
+
+  /// Resolves the temp file path inside the cache dir for streaming writes.
+  Future<Directory?> getCacheDirectory() async {
+    if (!enabled) return null;
+    await ensureInitialized();
+    return _dir;
+  }
+
+  /// Registers a completed temp file streamed by [LocalAudioStreamProxy] into
+  /// the LRU cache using atomic rename (low RAM, zero duplicate download).
+  Future<CachedAudioHit?> commitTempFile({
+    required String trackKey,
+    required String preferredQuality,
+    required String actualQuality,
+    required String contentType,
+    required String sourceUrl,
+    required File tempFile,
+    required int sizeBytes,
+  }) async {
+    if (!enabled ||
+        sizeBytes < minValidAudioBytes ||
+        sizeBytes > maxSingleFileBytes ||
+        sizeBytes > _maxBytes) {
+      await _safeDelete(tempFile);
+      return null;
+    }
+    await ensureInitialized();
+    final dir = _dir;
+    if (dir == null) {
+      await _safeDelete(tempFile);
+      return null;
+    }
+    final key = buildKey(trackKey, preferredQuality);
+    final existing = _entries[key];
+    if (existing != null && await File(existing.path).exists()) {
+      await _safeDelete(tempFile);
+      return CachedAudioHit(
+        path: existing.path,
+        actualQuality: existing.actualQuality,
+      );
+    }
+    final cleanQuality = _sanitizeToken(
+      actualQuality,
+      fallback: _sanitizeToken(preferredQuality),
+    );
+    final ext = _inferExtension(contentType, sourceUrl);
+    final finalPath =
+        '${dir.path}${Platform.pathSeparator}${key}__$cleanQuality.$ext';
+    try {
+      final prev = _entries.remove(key);
+      if (prev != null) {
+        _totalBytes = (_totalBytes - prev.sizeBytes).clamp(0, 1 << 62);
+        await _safeDelete(File(prev.path));
+      }
+      final targetFile = File(finalPath);
+      if (await targetFile.exists()) {
+        await _safeDelete(targetFile);
+      }
+      await tempFile.rename(finalPath);
+      _entries[key] = _DiskCacheEntry(
+        key: key,
+        path: finalPath,
+        actualQuality: cleanQuality,
+        sizeBytes: sizeBytes,
+        modifiedMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      _totalBytes += sizeBytes;
+      await _evictIfNeeded();
+      return CachedAudioHit(path: finalPath, actualQuality: cleanQuality);
+    } catch (_) {
+      await _safeDelete(tempFile);
+      return null;
+    }
+  }
+
   /// Streams [source] sequentially into a `.part` file using a 256 KiB write
   /// buffer, then atomically renames to `<hash>__<actualQuality>.<ext>`.
   Future<CachedAudioHit?> cacheTrack({

@@ -10,6 +10,7 @@ export 'src/models/library_models.dart';
 export 'src/models/plugin_meta.dart';
 export 'src/playback/audio_disk_cache.dart';
 export 'src/playback/aurora_radio.dart';
+export 'src/playback/dynamic_buffer_controller.dart';
 export 'src/playback/queue_controller.dart';
 export 'src/plugin/js_engine.dart';
 export 'src/plugin/media_source_cache.dart';

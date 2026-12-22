@@ -154,6 +154,33 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         locked: _desktopLyrics?.locked ?? false,
       );
     }));
+
+    // Safeguard on Windows/macOS/Linux: ensure the main window is shown & focused
+    // after the first Flutter frame even if `waitUntilReadyToShow` raced.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+        unawaited(() async {
+          try {
+            final visBefore = await windowManager.isVisible();
+            final minBefore = await windowManager.isMinimized();
+            final boundsBefore = await windowManager.getBounds();
+            if (minBefore) {
+              await windowManager.restore();
+            }
+            await windowManager.show();
+            await windowManager.focus();
+            final visAfter = await windowManager.isVisible();
+            final boundsAfter = await windowManager.getBounds();
+            final msg =
+                '[PrismAura Window] before(vis=$visBefore min=$minBefore bounds=$boundsBefore) after(vis=$visAfter bounds=$boundsAfter)';
+            debugPrint(msg);
+          } catch (e) {
+            debugPrint('[PrismAura Window] show safeguard failed: $e');
+          }
+        }());
+      }
+    });
   }
 
   Timer? _errorDismissTimer;
